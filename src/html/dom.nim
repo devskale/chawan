@@ -659,7 +659,7 @@ proc newCSSStyleDeclaration(element: Element; value: Str; computed = false;
 proc isConnected*(node: Node): bool
 proc lastChildSlow(node: Node): Node
 proc nextDescendant(node, start: Node; skip = false): Node
-proc nextDescendantShadow(node, start: Node): Node
+proc nextDescendantShadow(node, start: Node; skip = false): Node
 proc parentElement*(node: Node): Element
 proc parentNodeHost(node: Node): Node
 proc previousSibling*(node: Node): Node
@@ -1794,8 +1794,8 @@ proc nextDescendant(node, start: Node; skip = false): Node =
   # done
   Node(nil)
 
-proc nextDescendantShadow(node, start: Node): Node =
-  if (let node = node as ParentNode; node != nil):
+proc nextDescendantShadow(node, start: Node; skip = false): Node =
+  if not skip and (let node = node as ParentNode; node != nil):
     if node.firstChildShadow != nil:
       return node.firstChildShadow
   # climb up until we find a non-last leaf (this might be node itself)
@@ -4038,9 +4038,9 @@ jsClassPublicDef(Document):
       JSValue {.jsfunc.} =
     let event = case atom.toStaticAtomLower()
     of satMessageevent:
-      ctx.newMessageEvent(satUempty.view()).asEvent
+      newMessageEvent(satUempty.view()).asEvent
     of satCustomevent:
-      ctx.newCustomEvent(satUempty.view()).asEvent
+      newCustomEvent(satUempty.view()).asEvent
     of satEvent, satEvents, satHtmlevents, satSvgevents:
       newEvent(satUempty, EventTarget(nil), bubbles = false,
         cancelable = false)
@@ -5549,7 +5549,11 @@ proc reflectAttr(element: Element; ctx: JSContext; name: CAtom;
   else:
     element.reflectLocalAttr(ctx, name, value, oldValue)
   element.asNode.document.invalidateCollections()
-  element.invalidate()
+  let parent = element.asNode.parentElement
+  if parent != nil:
+    parent.invalidate();
+  else:
+    element.invalidate()
 
 proc reflectAttr(element: Element; ctx: JSContext; attr: AttrData;
     oldValue: StrNil) =
@@ -5626,7 +5630,7 @@ proc invalidate*(element: Element) =
     if desc != nil:
       skip = desc.computed == nil or efRestyle in desc.flags
       desc.flags.incl(efRestyle)
-    node = node.nextDescendant(element.asNode, skip)
+    node = node.nextDescendantShadow(element.asNode, skip)
 
 proc ensureStyle*(element: Element) =
   # note: it is not valid to call this on disconnected elements
