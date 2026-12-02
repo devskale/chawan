@@ -66,12 +66,11 @@ proc processBackspace(line: Str): Str =
         s &= (if inB: "</b>" else: "<b>")
         inB = pendingInB
       if thiscs.len > 0:
-        let cs = case line[thiscs.a]
-        of '&': str("&amp;")
-        of '<': str("&lt;")
-        of '>': str("&gt;")
-        else: line.substr(thiscs.a, thiscs.b)
-        s &= cs
+        case line[thiscs.a]
+        of '&': s &= "&amp;"
+        of '<': s &= "&lt;"
+        of '>': s &= "&gt;"
+        else: s &= line.toOpenArray(thiscs.a, thiscs.b)
       thiscs = i ..< i + n
       pendingInU = false
       pendingInB = false
@@ -83,12 +82,11 @@ proc processBackspace(line: Str): Str =
     s &= (if inB: "</b>" else: "<b>")
     inB = pendingInB
   if thiscs.len > 0:
-    let cs = case line[thiscs.a]
-    of '&': str("&amp;")
-    of '<': str("&lt;")
-    of '>': str("&gt;")
-    else: line.substr(thiscs.a, thiscs.b)
-    s &= cs
+    case line[thiscs.a]
+    of '&': s &= "&amp;"
+    of '<': s &= "&lt;"
+    of '>': s &= "&gt;"
+    else: s &= line.toOpenArray(thiscs.a, thiscs.b)
   if inU: s &= "</u>"
   if inB: s &= "</b>"
   s.toStr()
@@ -261,7 +259,7 @@ proc doMan(man, keyword, section: Str) =
   else:
     initStrM(' ', quoteShellPosix(section))
   let cmd = initStrM("MANCOLOR=1 GROFF_NO_SGR=1 MAN_KEEP_FORMATTING=1 ", man,
-    sectionOpt, ' ', quoteShellPosix(keyword))
+    " --", sectionOpt, ' ', quoteShellPosix(keyword))
   let (ofile, efile) = myOpen(cmd).orDie(ceInternalError, "failed to run man")
   var manword = initGrowbuf(keyword)
   if section != "":
@@ -379,11 +377,17 @@ proc main() =
   let path = getArgv(2)
   if t == "-r":
     let (keyword, section) = parseSection(path)
+    if keyword.startsWith("-") or section.startsWith("-"):
+      cgiDie(ceInvalidURL, "section or keyword starts with hyphen")
     doMan(man, keyword, section)
   elif t == "-k":
     let (keyword, section) = parseSection(path)
+    if keyword.startsWith("-") or section.startsWith("-"):
+      cgiDie(ceInvalidURL, "section or keyword starts with hyphen")
     discard doKeyword(apropos, keyword, section)
   elif t == "-l":
+    if path.startsWith("-"):
+      cgiDie(ceInvalidURL, "path starts with hyphen")
     doLocal(man, path)
   else:
     discard chaStdout.writeLine("Cha-Control: ConnectionError 1 invalid scheme")

@@ -1205,7 +1205,9 @@ proc importSheetFinish(window: Window; this: SheetElement;
 proc parseStylesheet(window: Window; this: SheetElement; s: Str;
     baseURL: URL; charset: Charset; layer: CAtom; finish: LoadSheetFinish;
     parseEnv: ParseSheetEnv; i: int) =
-  let sheet = s.parseStylesheet(baseURL, addr window.settings, coAuthor, layer)
+  let title = this.asElement.attr(satTitle)
+  let sheet = s.parseStylesheet(title, baseURL, addr window.settings, coAuthor,
+    layer)
   if sheet.s.importList.len == 0:
     let res = LoadSheetResult(head: sheet, tail: sheet)
     finish(window, this, res, parseEnv, i)
@@ -3817,8 +3819,8 @@ proc reflectEvent(document: Document; target: EventTarget;
 
 proc applyUASheet*(document: Document) =
   const ua = str(staticRead"res/ua.css")
-  let sheet = parseStylesheet(ua, URL(nil), addr document.window.settings,
-    coUserAgent, CAtomNull)
+  let sheet = parseStylesheet(ua, str(""), URL(nil),
+    addr document.window.settings, coUserAgent, CAtomNull)
   document.uaSheetsHead = sheet
   if document.documentElement != nil:
     document.documentElement.invalidate()
@@ -3827,8 +3829,8 @@ proc applyQuirksSheet*(document: Document) =
   if document.window == nil:
     return
   const quirks = str(staticRead"res/quirk.css")
-  let sheet = parseStylesheet(quirks, URL(nil), addr document.window.settings,
-    coUserAgent, CAtomNull)
+  let sheet = parseStylesheet(quirks, str(""), URL(nil),
+    addr document.window.settings, coUserAgent, CAtomNull)
   document.uaSheetsHead.next = sheet
   if document.documentElement != nil:
     document.documentElement.invalidate()
@@ -3836,8 +3838,8 @@ proc applyQuirksSheet*(document: Document) =
 proc applyUserSheets*(document: Document; user: openArray[Str]) =
   var tail: CSSStylesheet
   for s in user:
-    let sheet = parseStylesheet(s, URL(nil), addr document.window.settings,
-      coUser, CAtomNull)
+    let sheet = parseStylesheet(s, str(""), URL(nil),
+      addr document.window.settings, coUser, CAtomNull)
     if tail != nil:
       tail.next = sheet
     else:
@@ -5223,9 +5225,17 @@ proc attrulgz*(element: Element; s: StaticAtom): Opt[uint32] =
 proc attrul*(element: Element; s: StaticAtom): Opt[uint32] =
   return parseUInt32(element.attr(s).toOpenArray(), allowSign = true)
 
-proc attrdgz(element: Element; s: StaticAtom): Opt[float64] =
-  let d = parseFloat64(element.attr(s))
-  if isNaN(d) or d <= 0:
+proc attrd(element: Element; name: StaticAtom): Opt[float64] =
+  let s = element.attr(name)
+  var i = s.skipBlanks(0)
+  let d = atod(s.toCStringConst(), i)
+  if isNaN(d):
+    return err()
+  ok(d)
+
+proc attrdgz(element: Element; name: StaticAtom): Opt[float64] =
+  let d = element.attrd(name).get(0)
+  if d <= 0:
     return err()
   ok(d)
 
@@ -5428,11 +5438,21 @@ proc reflectLocalAttr(element: Element; ctx: JSContext; name: StaticAtom;
           let html = document.documentElement
           if html != nil:
             html.invalidate()
+    elif name == satTitle:
+      #TODO update disabled?
+      for sheet in link.asSheetElement.sheets:
+        sheet.title = value.asStr
     if connected and name in {satHref, satRel, satDisabled}:
       link.fetchStarted = false
       let window = document.window
       if window != nil:
         window.loadLink(link)
+  of ttStyle:
+    if name == satTitle:
+      let element = element as HTMLStyleElement
+      #TODO update disabled?
+      for sheet in element.asSheetElement.sheets:
+        sheet.title = value.asStr
   of ttA:
     if name == satHref:
       element.flags.excl(efVisited)
@@ -5673,8 +5693,9 @@ proc insertionSteps(element: Element; ctx: JSContext;
     let style = element as HTMLStyleElement
     if style.asNode.isConnected():
       let document = style.asNode.document
+      let title = style.asElement.attr(satTitle)
       if document.sheetTitle == "":
-        document.sheetTitle = style.asElement.attr(satTitle)
+        document.sheetTitle = title
       style.updateSheet()
   of ttDetails:
     let u = element.findAttr(satOpen)
@@ -5685,8 +5706,9 @@ proc insertionSteps(element: Element; ctx: JSContext;
   of ttScript:
     postConnectionNodes.add(element)
   of ttBase:
-    element.asNode.document.internalBaseURL = URL(nil)
-    #TODO invalidate :visited
+    if element.asNode.isConnected():
+      element.asNode.document.internalBaseURL = URL(nil)
+      #TODO invalidate :visited
   elif element.namespaceURI == satNamespaceSVG:
     element.insertionStepsSVG()
   else:
@@ -5844,7 +5866,7 @@ proc isDefined*(element: Element): bool =
 proc getProgressPosition*(element: Element): float64 =
   if not element.attrb(satValue):
     return -1
-  let value = element.attrdgz(satValue).get(0)
+  let value = element.attrd(satValue).get(0)
   let max = element.attrdgz(satMax).get(1)
   return min(value, max) / max
 
@@ -6777,7 +6799,7 @@ proc tagType*(element: HTMLElement): TagType =
 type
   ReflectType = enum
     rtStr, rtStrNull, rtUrl, rtBool, rtLong, rtUlongGz, rtUlong, rtDoubleGz,
-    rtReferrerPolicy, rtCrossOrigin, rtMethod, rtForm, rtDir
+    rtDoubleGzClamp, rtReferrerPolicy, rtCrossOrigin, rtMethod, rtForm, rtDir
 
   ReflectEntry = object
     attrname: StaticAtom
@@ -6814,6 +6836,9 @@ template makeco(name: StaticAtom): ReflectEntry =
 template makem(name: StaticAtom): ReflectEntry =
   ReflectEntry(attrname: name, t: rtMethod)
 
+template makedgzc(name: StaticAtom; default: uint32): ReflectEntry =
+  ReflectEntry(attrname: name, t: rtDoubleGzClamp, u: default)
+
 template makedgz(name: StaticAtom; default: uint32): ReflectEntry =
   ReflectEntry(attrname: name, t: rtDoubleGz, u: default)
 
@@ -6825,108 +6850,119 @@ template makedir(): ReflectEntry =
 
 # Note: this table only works for tag types with a registered interface.
 type ReflectedAttr* = enum
-  raTarget = "target"
+  raAlt = "alt"
+  raCite = "cite"
   raColor = "color"
+  raCols = "cols"
+  raContent = "content"
+  raCrossorigin = "crossorigin"
+  raData = "data"
+  raDatetime = "datetime"
+  raDisabled = "disabled"
+  raEncoding = "encoding"
+  raEnctype = "enctype"
   raFace = "face"
-  raSizeStr = "size"
-  raValueStr = "value"
-  raValueLong = "value"
+  raFor = "for"
+  raForm = "form"
+  raFormmethod = "formmethod"
+  raHeight = "height"
+  raHref = "href"
+  raHttpequiv = "http-equiv"
+  raIsmap = "ismap"
+  raMax = "max"
+  raMaxStr = "max"
+  raMedia = "media"
+  raMethod = "method"
+  raMinStr = "min"
+  raName = "name"
+  raNovalidate = "novalidate"
+  raOpen = "open"
+  raReferrerpolicy = "referrerpolicy"
+  raRel = "rel"
   raRequired = "required"
   raReversed = "reversed"
-  raName = "name"
-  raOpen = "open"
-  raNovalidate = "novalidate"
-  raSelected = "selected"
-  raRel = "rel"
-  raFor = "for"
-  raHttpequiv = "http-equiv"
-  raContent = "content"
-  raMedia = "media"
-  raDatetime = "datetime"
-  raType = "type"
-  raCols = "cols"
   raRows = "rows"
-  raSizeSelect = "size"
+  raSelected = "selected"
   raSizeInput = "size"
-  raWidth = "width"
-  raHeight = "height"
-  raAlt = "alt"
-  raSrcset = "srcset"
+  raSizeSelect = "size"
+  raSizeStr = "size"
   raSizes = "sizes"
-  raCrossorigin = "crossorigin"
-  raReferrerpolicy = "referrerpolicy"
-  raMethod = "method"
-  raFormmethod = "formmethod"
-  raUsemap = "usemap"
-  raIsmap = "ismap"
-  raDisabled = "disabled"
   raSrc = "src"
-  raCite = "cite"
-  raHref = "href"
-  raData = "data"
-  raValueDoubleGz = "value"
+  raSrcset = "srcset"
+  raTarget = "target"
+  raType = "type"
+  raUsemap = "usemap"
+  raValueLong = "value"
+  raValueProgress = "value"
+  raValueStr = "value"
   raValuetype = "valuetype"
-  raMax = "max"
-  raForm = "form"
+  raWidth = "width"
   # super-global attributes
-  raTitle = "title"
-  raLang = "lang"
+  raAutofocus = "autofocus"
   raDir = "dir"
   raHidden = "hidden"
+  raLang = "lang"
+  raTitle = "title"
 
 const ReflectMap = [
   # non-global attributes
-  raTarget: makes(satTarget),
+  raAlt: makes(satAlt),
+  raCite: makeurl(satCite),
   raColor: makesnull(satColor),
+  raCols: makeul(satCols, 20u32),
+  raContent: makes(satContent),
+  raCrossorigin: makeco(satCrossorigin),
+  raData: makeurl(satData),
+  raDatetime: makes(satDatetime),
+  raDisabled: makeb(satDisabled),
+  raEncoding: makes(satEncoding),
+  raEnctype: makes(satEnctype),
   raFace: makes(satFace),
-  raSizeStr: makes(satSize),
-  raValueStr: makes(satValue),
-  raValueLong: makel(satValue),
+  raFor: makes(satFor),
+  raForm: makeform(),
+  raFormmethod: makem(satFormmethod),
+  raHeight: makeul(satHeight, 150u32),
+  raHref: makeurl(satHref),
+  raHttpequiv: makes(satHttpEquiv),
+  raIsmap: makeb(satIsmap),
+  raMax: makedgz(satMax, 1),
+  raMaxStr: makes(satMax),
+  raMedia: makes(satMedia),
+  raMethod: makem(satMethod),
+  raMinStr: makes(satMin),
+  raName: makes(satName),
+  raNovalidate: makeb(satNovalidate),
+  raOpen: makes(satOpen),
+  raReferrerpolicy: makerp(satReferrerpolicy),
+  raRel: makes(satRel),
   raRequired: makeb(satRequired),
   raReversed: makeb(satReversed),
-  raName: makes(satName),
-  raOpen: makes(satOpen),
-  raNovalidate: makeb(satNovalidate),
-  raSelected: makeb(satSelected),
-  raRel: makes(satRel),
-  raFor: makes(satFor),
-  raHttpequiv: makes(satHttpEquiv),
-  raContent: makes(satContent),
-  raMedia: makes(satMedia),
-  raDatetime: makes(satDatetime),
-  raType: makes(satType),
-  raCols: makeul(satCols, 20u32),
   raRows: makeul(satRows, 1u32),
-  raSizeSelect: makeulgz(satSize, 0u32),
+  raSelected: makeb(satSelected),
   raSizeInput: makeulgz(satSize, 20u32),
-  raWidth: makeul(satWidth, 300u32),
-  raHeight: makeul(satHeight, 150u32),
-  raAlt: makes(satAlt),
-  raSrcset: makes(satSrcset),
+  raSizeSelect: makeulgz(satSize, 0u32),
+  raSizeStr: makes(satSize),
   raSizes: makes(satSizes),
-  raCrossorigin: makeco(satCrossorigin),
-  raReferrerpolicy: makerp(satReferrerpolicy),
-  raMethod: makem(satMethod),
-  raFormmethod: makem(satFormmethod),
-  raUsemap: makes(satUsemap),
-  raIsmap: makeb(satIsmap),
-  raDisabled: makeb(satDisabled),
   raSrc: makeurl(satSrc),
-  raCite: makeurl(satCite),
-  raHref: makeurl(satHref),
-  raData: makeurl(satData),
-  raValueDoubleGz: makedgz(satValue, 0),
+  raSrcset: makes(satSrcset),
+  raTarget: makes(satTarget),
+  raType: makes(satType),
+  raUsemap: makes(satUsemap),
+  raValueLong: makel(satValue),
+  raValueProgress: makedgzc(satValue, 0),
+  raValueStr: makes(satValue),
   raValuetype: makedgz(satValue, 0),
-  raMax: makedgz(satMax, 1),
-  raForm: makeform(),
+  raWidth: makeul(satWidth, 300u32),
+
   # super-global attributes
-  raTitle: makes(satTitle),
-  raLang: makes(satLang),
+  raAutofocus: makeb(satAutofocus),
   raDir: makedir(),
-  raHidden: makeb(satHidden)
+  raHidden: makeb(satHidden),
+  raLang: makes(satLang),
+  raTitle: makes(satTitle),
 ]
 
-const SuperGlobalAttrs = [raTitle, raLang, raDir, raHidden]
+const SuperGlobalAttrs = [raAutofocus, raTitle, raLang, raDir, raHidden]
 
 static:
   # In the reflection magic we allocate 9 bits to attribute names and 7 bits
@@ -6968,7 +7004,7 @@ proc jsReflectGet0(ctx: JSContext; htmlElement: HTMLElement; magic: cint):
     return ctx.toJS(element.attrl(name).get(i))
   of rtUlong: return ctx.toJS(element.attrul(name).get(entry.u))
   of rtUlongGz: return ctx.toJS(element.attrulgz(name).get(entry.u))
-  of rtDoubleGz:
+  of rtDoubleGz, rtDoubleGzClamp:
     # we do not have fractional default values, so we actually store them
     # as uint32 and convert here.
     let f = float32(entry.u)
@@ -7015,12 +7051,15 @@ proc jsReflectSet0(ctx: JSContext; htmlElement: HTMLElement; val: JSValueConst;
     ?ctx.fromJS(val, x)
     if x > 0:
       element.setAttr(ctx, name, x.toStr().asDOMString)
-  of rtDoubleGz:
+  of rtDoubleGz, rtDoubleGzClamp:
     var x: float64
     ?ctx.fromJS(val, x)
     if classify(x) in {fcInf, fcNegInf, fcNan}:
       return JS_ThrowTypeError(ctx, "double expected")
-    element.setAttr(ctx, name, dtoa(x).asDOMString)
+    if x > 0:
+      element.setAttr(ctx, name, dtoa(x).asDOMString)
+    elif entry.t == rtDoubleGzClamp:
+      element.setAttr(ctx, name, domStr("0"))
   of rtForm: discard
   return JS_UNDEFINED
 
@@ -7193,13 +7232,13 @@ proc onFinishToBlob(response: Response; success: bool) =
     JS_FreeContext(ctx)
     return
   let blob = response.onFinishBlob()
-  let jsBlob = ctx.toJSNew(blob)
+  let jsBlob = trace(ctx.toJSNew(blob))
   if JS_IsException(jsBlob.vc):
     JS_FreeContext(ctx)
     return
   let window = this.asNode.document.window
   #TODO invoke (with all the ceremony that entails)
-  let res = trace(ctx.callSink(callback, JS_UNDEFINED.vc, jsBlob))
+  let res = trace(ctx.call(callback, JS_UNDEFINED.vc, jsBlob.vc))
   let rt = JS_GetRuntime(ctx)
   let inScript = rt.getOpaque().inScript
   if JS_IsException(res.vc):
@@ -7537,10 +7576,9 @@ proc updateSheetFinish(window: Window; this: SheetElement; res: LoadSheetResult;
     env: ParseSheetEnv; i: int) =
   this.updateSheet(res.head, res.tail)
   if this.asNode.isConnected():
-    let title = this.asElement.attr(satTitle)
     let document = this.asNode.document
     for sheet in this.sheets:
-      sheet.disabled = title != "" and title != document.sheetTitle
+      sheet.disabled = sheet.title != "" and sheet.title != document.sheetTitle
 
 proc updateSheet*(this: HTMLStyleElement) =
   let document = this.asNode.document
@@ -8466,7 +8504,7 @@ proc registerElements(ctx: JSContext): Opt[void] =
     ?ctx.reflectAttributes(HTMLSourceElementDef.id, raMedia, raType, raWidth,
       raHeight, raSrc, raSrcset, raSizes)
     ?ctx.reflectAttributes(HTMLModElementDef.id, raDatetime, raCite)
-    ?ctx.reflectAttributes(HTMLProgressElementDef.id, raValueDoubleGz, raMax)
+    ?ctx.reflectAttributes(HTMLProgressElementDef.id, raValueProgress, raMax)
     ?ctx.reflectAttributes(HTMLSlotElementDef.id, raName)
     ?ctx.reflectAttributes(HTMLParamElementDef.id, raName, raValueStr, raType,
       raValuetype)
