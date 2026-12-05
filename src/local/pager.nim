@@ -438,8 +438,7 @@ proc evalAction(pager: Pager; ctx: JSContext; arg0: int32;
     let fun = traceCallback(val.toJSValue())
     pager.term.catchSigint()
     val = if arg0 != 0:
-      let arg = trace(ctx.toJS(arg0))
-      trace(ctx.call(fun, JS_UNDEFINED.vc, arg.vc))
+      trace(ctx.call(fun, JS_UNDEFINED.vc, ctx.toJSConst(arg0)))
     else: # no precnum
       trace(ctx.call(fun, JS_UNDEFINED.vc))
     pager.term.respectSigint()
@@ -1672,8 +1671,7 @@ proc initMailcap(pager: Pager; ctx: JSContext; init: BufferInit): JSValue =
     let (_, i) = pager.findMailcapPrevNext(init, -1)
     if i < 0 and init.shortContentType.isTextType():
       return ctx.connected2(pager, init)
-    let arg0 = ?trace(ctx.toJS(i))
-    return ctx.connected(init, bcrMailcap, arg0.vc)
+    return ctx.connected(init, bcrMailcap, ctx.toJSConst(i))
 
 proc handleRead(pager: Pager; ctx: JSContext; data: BufferInitData): JSValue =
   let init = data.init
@@ -2535,11 +2533,8 @@ jsClassDef(Pager):
       flags.incl(bifSave)
     if not t.history:
       flags.excl(bifHistory)
-    let allowHttpFromFile = when NimMajor < 2:
-      pager.config.bits[coAllowHttpFromFile].bool
-    else:
-      pager.config{"allowHttpFromFile"}
-    if allowHttpFromFile and request.url.schemeType in {stFile, stStream}:
+    if pager.config{"allowHttpFromFile"} and
+        request.url.schemeType in {stFile, stStream}:
       loaderConfig.allowSchemes = loaderConfig.allowSchemes + {stHttp, stHttps}
     if bufferConfig.scripting != smFalse:
       loaderConfig.allowSchemes.incl(stXChaCookie)
