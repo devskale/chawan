@@ -6356,7 +6356,11 @@ static JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     p->is_constructor = (cproto == JS_CFUNC_constructor ||
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
-                         cproto == JS_CFUNC_constructor_or_func_magic);
+                         cproto == JS_CFUNC_constructor_or_func_magic ||
+                         cproto == JS_CFUNC_constructor_strict ||
+                         cproto == JS_CFUNC_constructor_magic_strict ||
+                         cproto == JS_CFUNC_constructor_or_func_strict ||
+                         cproto == JS_CFUNC_constructor_or_func_magic_strict);
     if (!name)
         name = "";
     name_atom = JS_NewAtom(ctx, name);
@@ -18554,7 +18558,20 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     sf->arg_buf = (JSValue*)arg_buf;
 
     func = p->u.cfunc.c_function;
+redo:
     switch(cproto) {
+    case JS_CFUNC_generic_strict:
+    case JS_CFUNC_generic_magic_strict:
+    case JS_CFUNC_constructor_strict:
+    case JS_CFUNC_constructor_magic_strict:
+    case JS_CFUNC_constructor_or_func_strict:
+    case JS_CFUNC_constructor_or_func_magic_strict:
+        if (unlikely(argc < arg_count)) {
+            return JS_ThrowTypeError(ctx, "expected %d arguments, but got %d",
+                arg_count, argc);
+        }
+        cproto -= JS_CFUNC_generic_strict;
+        goto redo;
     case JS_CFUNC_constructor:
     case JS_CFUNC_constructor_or_func:
         if (!(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
@@ -58436,18 +58453,25 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->byte_length = len;
     abuf->max_byte_length = max_len ? *max_len : -1;
     if (alloc_flag) {
-        if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
-            rt->sab_funcs.sab_alloc) {
-            // TOOD(bnoordhuis) resizing backing memory for SABs atomically
+        if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+            // TODO(bnoordhuis) resizing backing memory for SABs atomically
             // is hard so we cheat and allocate |maxByteLength| bytes upfront
             sab_alloc_len = max_len ? *max_len : len;
-            abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
-                                                 max_int(sab_alloc_len, 1));
+            if (rt->sab_funcs.sab_alloc) {
+                abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
+                                                     max_int(sab_alloc_len, 1));
+                if (!abuf->data)
+                    JS_ThrowOutOfMemory(ctx);
+            } else {
+                assert(free_func == js_array_buffer_free);
+                abuf->data = js_malloc(ctx, sab_alloc_len);
+            }
             if (!abuf->data)
                 goto fail;
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
+            assert(free_func == js_array_buffer_free);
             abuf->data = js_mallocz(ctx, max_int(len, 1));
             if (!abuf->data)
                 goto fail;
