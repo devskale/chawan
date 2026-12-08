@@ -134,7 +134,8 @@ proc matches(element, scope: Element; pc: PseudoClass;
     hasDeps = true
     depends.add(element, dtHover)
     return element.hover
-  of pcRoot: return element == element.asNode.document.documentElement
+  of pcRoot:
+    return element == element.asNode.document.asParentNode.firstElementChild
   of pcChecked:
     if (let element = element as HTMLInputElement; element != nil):
       hasDeps = true
@@ -170,8 +171,9 @@ proc matches(element, scope: Element; pc: PseudoClass;
 
 proc matchesLang(element: Element; lang: Str): bool =
   for element in element.branchElems:
-    if element.attrb(satLang):
-      return element.attr(satLang) == lang
+    let u = element.findAttr(satLang)
+    if u != uint32.high:
+      return element.getAttr(u) == lang
   false
 
 proc matchesNthChild(element, scope: Element; nthChild: CSSNthChild;
@@ -263,9 +265,7 @@ proc matches(element, scope: Element; sel: Selector;
   of stLang:
     return element.matchesLang(sel.value)
   of stHost:
-    if host:
-      return element.matches(scope, sel.host.csel, depends, ohasDeps)
-    return false
+    return host and element.matches(scope, sel.host.csel, depends, ohasDeps)
 
 proc matches(element, scope: Element; sels: CompoundSelector;
     depends: var DependencyInfo; ohasDeps: var bool; host = false): bool =

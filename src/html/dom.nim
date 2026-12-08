@@ -19,11 +19,9 @@ import html/domcanvas
 import html/domexception
 import html/domrect
 import html/event
-import html/performance
-import html/script
+import html/window
 import io/console
 import io/dynstream
-import io/timeout
 import js/fromjs
 import js/jsbind
 import js/jsnull
@@ -108,38 +106,6 @@ type
     bmp: NetworkBitmap
     cacheId: int
     subtype: Str
-
-  Window* = JSRef[WindowObj]
-
-  WindowObj* = object of EventTargetObj
-    bc*: RootRef # backref to BufferContext
-    console*: Console
-    event*: Event
-    settings*: EnvironmentSettings
-    loader*: FileLoader
-    jsctx*: JSContext
-    document*: Document
-    timeouts*: TimeoutState
-    importMapsAllowed*: bool
-    dangerAlwaysSameOrigin*: bool # for client, insecure if Window sets true
-    remoteSheetNum*: uint32
-    loadedSheetNum*: uint32
-    remoteImageNum*: uint32
-    loadedImageNum*: uint32
-    imageURLCache*: StrMap
-    svgCache*: StrMap
-    corsCache*: StrMap
-    # ID of the next image
-    imageId*: int
-    # list of streams that must be closed for canvas rendering on load
-    pendingCanvasCtls*: seq[CanvasRenderingContext2D]
-    imageTypes*: MimeTypesImages
-    userAgent*: Str
-    referrer*: Str
-    internalPerformance*: Performance # may be nil
-    timeOrigin*: float64
-    urandom*: PosixStream
-    history*: History # may be nil
 
   CECallbackType = enum
     cctConnected = "connectedCallback"
@@ -303,7 +269,7 @@ type
   DOMTokenList* = JSRef[DOMTokenListObj]
 
   DOMTokenListObj = object of ElementAccessorObj
-    toks: DOMTokenArrayView
+    toks: DOMTokenArray
     element: Element
 
   DOMStringMapObj = object of ElementAccessorObj
@@ -675,7 +641,6 @@ proc serializeFragmentInner*(res: var Growbuf; child: Node; parentType: TagType;
 proc getChildList*(node: ParentNode): seq[Node]
 proc insert*(parent: ParentNode; ctx: JSContext; node, before: Node;
   suppressObservers = false)
-proc replaceAll(parent: ParentNode; ctx: JSContext; node: Node)
 proc replaceAll*(parent: ParentNode; ctx: JSContext; s: sink DOMString)
 proc firstChild(parent: ParentNode): lent Node
 proc firstChildShadow(parent: ParentNode): lent Node
@@ -695,7 +660,6 @@ proc adopt(document: Document; node: Node; ctx: JSContext)
 proc applyStyleDependencies*(root: RootNode; element: Element;
   depends: DependencyInfo)
 proc baseURL*(document: Document): URL
-proc documentElement*(document: Document): Element
 proc findFirst*(document: Document; tagType: TagType): HTMLElement
 proc focus*(document: Document): Element
 proc invalidateCollections*(document: Document)
@@ -715,9 +679,9 @@ proc setAttr(element: Element; ctx: JSContext; name: CAtom;
   value: sink DOMString)
 proc setAttr*(element: Element; ctx: JSContext; name: StaticAtom;
   value: sink DOMString)
-proc attr*(element: Element; s: StaticAtom): Str
-proc attrb*(element: Element; qualifiedName: CAtom): bool
-proc attrb*(element: Element; at: StaticAtom): bool
+proc attr*(element: Element; name: StaticAtom): Str
+proc attrb*(element: Element; name: CAtom): bool
+proc attrb*(element: Element; name: StaticAtom): bool
 proc delAttr(element: Element; ctx: JSContext; u: uint32)
 proc delAttr(element: Element; ctx: JSContext; name: CAtom)
 proc elIndex*(this: Element): uint32
@@ -819,9 +783,6 @@ proc parseDocumentWriteChunk(wrapper: RootRef) {.importc: "cha_$1".}
 proc applyStyle(element: Element) {.importc: "cha_$1".}
 proc getClientRects(element: Element; firstOnly, blockOnly: bool): seq[DOMRect]
   {.importc: "cha_$1".}
-proc sheetLoaded(bc: RootRef) {.importc: "cha_$1".}
-proc imageLoaded(bc: RootRef) {.importc: "cha_$1".}
-proc navigate(bc: RootRef; url: URL) {.importc: "cha_$1".}
 proc ensureLayout(bc: RootRef; element: Element) {.importc: "cha_$1".}
 proc clickCallback(bc: RootRef; element: HTMLElement) {.importc: "cha_$1".}
 proc insertionStepsForm(element: Element) {.importc: "cha_$1".}
@@ -871,6 +832,12 @@ template asHTMLHyperlinkElement*[T: HTMLHyperlinkElementObj](x: JSRef[T]):
 template asElementAccessor[T: ElementAccessorObj](x: JSRef[T]):
     ElementAccessor =
   ElementAccessor(x)
+
+template document*(window: Window): Document =
+  Document(window.internalDocument)
+
+template `document=`*(window: Window; document: Document) =
+  window.internalDocument = document.asEventTarget
 
 # Iterators
 iterator childList*(node: ParentNode): Node {.inline.} =
@@ -1001,7 +968,7 @@ iterator elementDescendants(node: ParentNode; tag: set[TagType]): HTMLElement
         yield desc
 
 iterator displayedElements*(window: Window): Element {.inline.} =
-  var element = window.document.documentElement
+  var element = window.document.asParentNode.firstElementChild
   while element != nil:
     yield element
     element = element.nextDisplayedElement
@@ -1033,38 +1000,6 @@ proc hash(node: Node): Hash =
 iterator liveCollections(document: Document; node: Node): lent CollectionLike =
   for it in document.liveCollections.tabGetAll(node):
     yield CollectionLike(it)
-
-# Window/Global
-# For now, these are the same; on an API level however, getGlobal is
-# guaranteed to be non-null, while getWindow may return null in the
-# future.  (This is in preparation for Worker support.)
-proc getGlobal*(ctx: JSContext): Window =
-  cast[Window](ctx.getOpaque().globalObj)
-
-proc getWindow*(ctx: JSContext): Window =
-  cast[Window](ctx.getOpaque().globalObj)
-
-proc getAPIBaseURL(ctx: JSContext): URL {.exportc: "cha_$1".} =
-  let window = ctx.getWindow()
-  if window == nil or window.document == nil:
-    return URL(nil)
-  return window.document.baseURL
-
-proc getOrigin(ctx: JSContext): Origin {.exportc: "cha_$1".} =
-  ctx.getGlobal().settings.origin
-
-proc consoleError*(ctx: JSContext; ss: varargs[Str]) {.exportc: "cha_$1".} =
-  ctx.getGlobal().console.error(ss)
-
-proc setEvent(ctx: JSContext; event: Event): Event {.exportc: "cha_$1".} =
-  let window = ctx.getWindow()
-  if window != nil:
-    let res = move(window.event)
-    window.event = event
-    return res
-  Event(nil)
-
-const WindowEvents* = [satError, satLoad, satFocus, satBlur, satMessage]
 
 proc isHTMLElementOf(this: Collection; node: Node): bool =
   let element = node as HTMLElement
@@ -1112,78 +1047,18 @@ proc isLink(this: Collection; node: Node): bool =
   element != nil and element.tagType in {ttA, ttArea} and
     element.asElement.attrb(satHref)
 
-proc logException(window: Window; url: URL) =
-  window.console.error(str("Exception in document"), url.toStr(),
-    window.jsctx.getExceptionMsg())
+proc getAPIBaseURL(ctx: JSContext): URL {.exportc: "cha_$1".} =
+  let window = ctx.getWindow()
+  if window == nil or window.document == nil:
+    return URL(nil)
+  return window.document.baseURL
 
-proc isSameOrigin*(window: Window; origin: Origin): bool =
-  if window.dangerAlwaysSameOrigin: # for client
-    return true
-  return window.settings.origin.isSameOrigin(origin)
+proc getDocumentURL(document: EventTarget): URL {.exportc: "cha_$1".} =
+  (document as Document).url
 
-proc checkCORSResponse(input: Request; response: Response;
-    requestOrigin: ByteString): bool =
-  if response.status notin 200'u16..299'u16:
-    return false
-  let origin = response.headers.getAll(byteStr("Access-Control-Allow-Origin"))
-  if origin.len == 0:
-    return false
-  if origin == "*" and input.credentials != cmInclude:
-    return true
-  if origin != requestOrigin:
-    return false
-  input.credentials != cmInclude or
-    response.headers.getAll(byteStr("Access-Control-Allow-Credentials")) ==
-      "true"
-
-proc checkCORSRequest*(window: Window; input: Request): bool =
-  if input.url.schemeType == stData:
-    return true
-  if window.isSameOrigin(input.url.origin):
-    return true
-  #TODO redirect-taint
-  let requestOrigin = window.settings.origin.toStr().asByteString
-  if input.url.scheme != Str(requestOrigin).until(':'):
-    return false
-  if window.corsCache.getOrDefault(input.url.toStr()) != nil:
-    return false
-  input.headers[byteStr("Origin")] = requestOrigin
-  let headers = newHeaders(hgRequest, @{byteStr("Origin"): requestOrigin})
-  if headers == nil:
-    return false
-  let request = newRequest(input.url, hmOptions, headers)
-  if request == nil:
-    return false
-  let response = window.loader.doRequest(request)
-  if response == nil:
-    return false
-  window.loader.close(response)
-  if not checkCORSResponse(input, response, requestOrigin):
-    window.corsCache.put(StrMapItem(s: input.url.toStr()))
-    return false
-  true
-
-proc fetch*(window: Window; input: Request; finish: FetchFinish;
-    opaque: RootRef) =
-  if window.checkCORSRequest(input):
-    window.loader.fetch(input, finish, opaque)
-
-proc corsFetch(window: Window; input: Request; finish: FetchFinish;
-    opaque: RootRef) =
-  if not window.settings.images and input.url.scheme.startsWith("img-codec+"):
-    finish(opaque, Response(nil))
-    return
-  window.loader.fetch(input, finish, opaque)
-
-proc sheetLoaded(window: Window) =
-  inc window.loadedSheetNum
-  if window.bc != nil:
-    sheetLoaded(window.bc)
-
-proc imageLoaded*(window: Window) =
-  inc window.loadedImageNum
-  if window.bc != nil:
-    imageLoaded(window.bc)
+proc getDocumentCustomElements(ctx: JSContext; document: EventTarget): JSValue
+    {.exportc: "cha_$1".} =
+  ctx.toJS((document as Document).customElements)
 
 proc importSheetFinish(window: Window; this: SheetElement;
     res: LoadSheetResult; env: ParseSheetEnv; i: int) =
@@ -1208,7 +1083,7 @@ proc parseStylesheet(window: Window; this: SheetElement; s: Str;
     baseURL: URL; charset: Charset; layer: CAtom; finish: LoadSheetFinish;
     parseEnv: ParseSheetEnv; i: int) =
   let title = this.asElement.attr(satTitle)
-  let sheet = s.parseStylesheet(title, baseURL, addr window.settings, coAuthor,
+  let sheet = s.parseStylesheet(title, baseURL, window.settings, coAuthor,
     layer)
   if sheet.s.importList.len == 0:
     let res = LoadSheetResult(head: sheet, tail: sheet)
@@ -1253,7 +1128,7 @@ proc cssDecode(iq: Str; fallback: Charset): Str =
   iq.toOpenArray(offset, iq.high).decodeAll(charset)
 
 type
-  LoadSheetEnv* {.final.} = ref object of BlobOpaque
+  LoadSheetEnv {.final.} = ref object of BlobOpaque
     window: Window
     this: SheetElement
     url: URL
@@ -1262,11 +1137,6 @@ type
     layer: CAtom
     i: int
     parseEnv: ParseSheetEnv
-
-proc mark*(rt: JSRuntime; env: LoadSheetEnv; markFunc: JS_MarkFunc) =
-  rt.markObj(env.window, markFunc)
-  rt.markObj(env.this, markFunc)
-  rt.markObj(env.url, markFunc)
 
 proc onFinishCSSText(response: Response; success: bool) =
   let env = LoadSheetEnv(response.opaque)
@@ -1321,7 +1191,7 @@ proc loadLinkFinish(window: Window; this: SheetElement;
   if media != "":
     var ctx = initCSSParser(media)
     let media = ctx.parseMediaQueryList(window.settings.attrsp)
-    applies = media.applies(addr window.settings)
+    applies = media.appliesSheet(window.settings)
   # Note: we intentionally load all sheets first and *then* check
   # whether media applies, to prevent media query based tracking.
   #TODO should we really keep the current sheet if the result is nil?
@@ -1347,22 +1217,6 @@ proc loadLink(window: Window; link: HTMLLinkElement) =
   if url != nil:
     inc window.remoteSheetNum
     window.loadSheet(link.asSheetElement, url, loadLinkFinish)
-
-proc getImageId*(window: Window): int =
-  let id = window.imageId
-  inc window.imageId
-  id
-
-proc fireEvent*(ctx: JSContext; event: Event; target: EventTarget) =
-  discard ctx.dispatch(target, event)
-
-proc fireEvent*(window: Window; event: Event; target: EventTarget) =
-  window.jsctx.fireEvent(event, target)
-
-proc fireEvent*(window: Window; name: StaticAtom; target: EventTarget;
-    bubbles, cancelable: bool) =
-  let event = newTrustedEvent(name, target, bubbles, cancelable)
-  window.fireEvent(event, target)
 
 type LoadEnv {.final.} = ref object of JSTaskEnv
   element: HTMLImageElement
@@ -1520,10 +1374,6 @@ proc loadImage*(window: Window; image: HTMLImageElement) =
   let request = newRequest(url, headers = headers)
   window.corsFetch(request, loadImage0, cachedURL)
 
-proc navigate*(window: Window; url: URL) =
-  if window.bc != nil:
-    navigate(window.bc, url)
-
 proc ensureLayout(window: Window; element: Element) =
   if window.bc != nil:
     ensureLayout(window.bc, element)
@@ -1535,8 +1385,9 @@ proc click(window: Window; element: HTMLElement) =
 proc windowChange*(window: Window) =
   let document = window.document
   document.ruleMap = nil
-  if document.documentElement != nil:
-    document.documentElement.invalidate()
+  let root = document.asParentNode.firstElementChild
+  if root != nil:
+    root.invalidate()
   let baseURL = document.baseURL
   var sheet = document.uaSheetsHead
   while sheet != nil:
@@ -1554,15 +1405,17 @@ proc windowChange*(window: Window) =
       if sheet.media != "":
         var ctx = initCSSParser(sheet.media)
         let media = ctx.parseMediaQueryList(window.settings.attrsp)
-        sheet.applies = media.applies(addr window.settings)
+        sheet.applies = media.appliesSheet(window.settings)
       sheet = sheet.next
     if shadow == nil:
       break
     sheet = shadow.authorSheetsHead
     shadow = shadow.next[]
 
-proc getComputedStyle0*(ctx: JSContext; window: Window; element: Element;
-    pseudoElt: JSValueConst): Opt[CSSStyleDeclaration] =
+proc getComputedStyleImpl(ctx: JSContext; window: Window;
+    jsElement, pseudoElt: JSValueConst): JSValue {.exportc: "cha_$1".} =
+  var element: Element
+  ?ctx.fromJS(jsElement, element)
   var pseudo = peNone
   if not JS_IsUndefined(pseudoElt):
     # This isn't what the spec says, but it seems to be what others do.
@@ -1575,19 +1428,20 @@ proc getComputedStyle0*(ctx: JSContext; window: Window; element: Element;
       pseudo = parseEnumNoCase[PseudoElement](s.toOpenArray(i, s.high))
         .get(peNone)
       if pseudo == peNone or pseudo notin {peBefore, peAfter} and i == 1:
-        return ok(newCSSStyleDeclaration(Element(nil), str("")))
+        return ctx.toJSNew(newCSSStyleDeclaration(Element(nil), str("")))
   if not element.asNode.isConnected():
-    return ok(newCSSStyleDeclaration(Element(nil), str("")))
+    return ctx.toJSNew(newCSSStyleDeclaration(Element(nil), str("")))
   if window.settings.scripting == smApp:
     element.ensureStyle()
     let decl = newCSSStyleDeclaration(element,
       element.getComputedStyle(pseudo).toStr(), computed = true,
       readonly = true)
-    return ok(decl)
+    return ctx.toJSNew(decl)
   # In lite mode, we just parse the "style" attribute and hope for
   # the best.
-  ok(newCSSStyleDeclaration(element, element.attr(satStyle), computed = true,
-    readonly = true))
+  let decl = newCSSStyleDeclaration(element, element.attr(satStyle),
+    computed = true, readonly = true)
+  ctx.toJSNew(decl)
 
 # CustomElementRegistry
 iterator defs(this: CustomElementRegistry): CustomElementDef =
@@ -2456,7 +2310,7 @@ proc isDefaultPassive(target: EventTarget): bool {.exportc: "cha_$1".} =
   #TODO what with Window?
   let document = node.document
   return document.asEventTarget == target or
-    document.documentElement.asEventTarget == target or
+    document.asParentNode.firstElementChild.asEventTarget == target or
     document.findFirst(ttBody).asEventTarget == target
 
 proc getParentImpl(eventTarget: EventTarget; isLoad: bool): EventTarget {.
@@ -2607,7 +2461,7 @@ jsClassDef(Node):
     ctx.cloneNodeImpl(node, node.document, deep, ParentNode(nil),
       CustomElementRegistry(nil))
 
-  proc childNodes(node: Node): NodeList {.jsfget.} =
+  proc childNodes(node: Node): NodeList {.jsnfget.} =
     var list = node.getLiveCollection(cnChildNodes) as NodeList
     if list == nil:
       list = newNodeList(node, match = nil, cmChildren, cnChildNodes)
@@ -2738,25 +2592,6 @@ proc toNode(ctx: JSContext; argv: openArray[JSValueConst];
     return err()
   ok(fragment)
 
-proc prependImpl(ctx: JSContext; parent: ParentNode;
-    nodes: openArray[JSValueConst]): JSValue =
-  let node = ?ctx.toNode(nodes, parent.asNode.document)
-  ctx.insertBeforeUndefined(parent, node, jsNull(parent.firstChild))
-
-proc appendImpl(ctx: JSContext; parent: ParentNode;
-    nodes: openArray[JSValueConst]): JSValue =
-  let node = ?ctx.toNode(nodes, parent.asNode.document)
-  return ctx.insertBeforeUndefined(parent, node, jsNull(Node))
-
-proc replaceChildrenImpl(ctx: JSContext; parent: ParentNode;
-    nodes: openArray[JSValueConst]): JSValue =
-  let node = ?ctx.toNode(nodes, parent.asNode.document)
-  let parent = parent.checkPreInsertValidity(node, Node(nil), pieChildren)
-  if parent.isErr:
-    return ctx.insertThrow(parent.error)
-  parent.get.replaceAll(ctx, node)
-  return JS_UNDEFINED
-
 proc previousSiblingExcept(this: Node; nodes: openArray[Node]): Node =
   var node = this.previousSibling
   while node != nil:
@@ -2773,40 +2608,35 @@ proc nextSiblingExcept(this: Node; nodes: openArray[Node]): Node =
     node = node.nextSibling
   node
 
-proc beforeImpl(ctx: JSContext; this: Node; argv: varargs[JSValueConst]):
-    JSValue =
-  var nodes: seq[Node]
-  ?ctx.toNodes(argv, this.document, nodes)
-  let parent = this.parentNode
-  if parent != nil:
-    let prev = this.previousSiblingExcept(nodes)
-    let node = ctx.toNode(nodes, this.document)
-    let before = if prev != nil: prev.nextSibling else: parent.firstChild
-    return ctx.insertBeforeUndefined(parent, node, jsNull(before))
-  return JS_UNDEFINED
+type ChildNodeInsertMagic = enum
+  cnimBefore, cnimAfter, cnimReplaceWith, cnimRemove
 
-proc afterImpl(ctx: JSContext; this: Node; argv: varargs[JSValueConst]):
-    JSValue =
-  var nodes: seq[Node]
-  ?ctx.toNodes(argv, this.document, nodes)
-  let parent = this.parentNode
-  if parent != nil:
-    let before = this.nextSiblingExcept(nodes)
-    let node = ctx.toNode(nodes, this.document)
-    return ctx.insertBeforeUndefined(parent, node, jsNull(before))
-  return JS_UNDEFINED
-
-proc replaceWithImpl(ctx: JSContext; this: Node; argv: varargs[JSValueConst]):
-    JSValue =
-  var nodes: seq[Node]
-  ?ctx.toNodes(argv, this.document, nodes)
-  let parent = this.parentNode
-  if parent != nil:
-    let before = this.nextSiblingExcept(nodes)
-    let node = ctx.toNode(nodes, this.document)
-    if this.parentNode == parent:
-      return ctx.replaceChildWithThrow(parent, this, node)
-    parent.insert(ctx, node, before)
+proc childNodeFunc(this: Node; ctx: JSContext; m: ChildNodeInsertMagic;
+    argv: varargs[JSValueConst]): JSValue =
+  # mixin ChildNode
+  if m == cnimRemove:
+    this.remove(ctx)
+  else:
+    var nodes: seq[Node]
+    ?ctx.toNodes(argv, this.document, nodes)
+    let parent = this.parentNode
+    if parent != nil:
+      let prev = if m == cnimBefore:
+        this.previousSiblingExcept(nodes)
+      else:
+        this.nextSiblingExcept(nodes)
+      let node = ctx.toNode(nodes, this.document)
+      case m
+      of cnimBefore:
+        let before = if prev != nil: prev.nextSibling else: parent.firstChild
+        return ctx.insertBeforeUndefined(parent, node, jsNull(before))
+      of cnimAfter:
+        return ctx.insertBeforeUndefined(parent, node, jsNull(prev))
+      of cnimReplaceWith:
+        if this.parentNode == parent:
+          return ctx.replaceChildWithThrow(parent, this, node)
+        parent.insert(ctx, node, prev)
+      of cnimRemove: discard
   return JS_UNDEFINED
 
 # ParentNode
@@ -2902,6 +2732,26 @@ proc replaceAll*(parent: ParentNode; ctx: JSContext; s: sink DOMString) =
   else:
     Text(nil)
   parent.replaceAll(ctx, text.asNode)
+
+type ParentNodeInsertMagic = enum
+  pnimPrepend, pnimAppend, pnimReplaceChildren
+
+proc parentNodeInsert(parent: ParentNode; ctx: JSContext;
+    m: ParentNodeInsertMagic; nodes: openArray[JSValueConst]): JSValue =
+  # merged ParentNode insertion functions (for smaller code)
+  let node = ?ctx.toNode(nodes, parent.asNode.document)
+  case m
+  of pnimPrepend:
+    ctx.insertBeforeUndefined(parent, node, jsNull(parent.firstChild))
+  of pnimAppend:
+    ctx.insertBeforeUndefined(parent, node, jsNull(Node))
+  of pnimReplaceChildren:
+    let node = ?ctx.toNode(nodes, parent.asNode.document)
+    let parent = parent.checkPreInsertValidity(node, Node(nil), pieChildren)
+    if parent.isErr:
+      return ctx.insertThrow(parent.error)
+    parent.get.replaceAll(ctx, node)
+    JS_UNDEFINED
 
 proc childElementCountImpl(node: ParentNode): uint32 =
   let last = node.lastElementChild
@@ -3166,29 +3016,22 @@ proc parseSelectors(ctx: JSContext; ds: DOMString): SelectorList =
       ds.asStr.toCStringConst())
   move(sels)
 
-proc querySelectorImpl(ctx: JSContext; node: ParentNode; q: DOMString):
+proc querySelector(node: ParentNode; ctx: JSContext; all: bool; q: DOMString):
     JSValue =
   let selectors = ctx.parseSelectors(q)
   if selectors.len == 0:
     return JS_EXCEPTION
-  let scope = node as Element
-  for element in node.elementDescendants:
-    if element.matchesList(scope, selectors):
-      return ctx.toJS(element)
-  return JS_NULL
-
-proc querySelectorAllImpl(ctx: JSContext; node: ParentNode; q: DOMString):
-    JSValue =
-  let selectors = ctx.parseSelectors(q)
-  if selectors.len == 0:
-    return JS_EXCEPTION
-  let this = newEmptyNodeList()
-  if this != nil:
+  let nodes = if all: newEmptyNodeList() else: NodeList(nil)
+  if not all or nodes != nil:
     let scope = node as Element
     for element in node.elementDescendants:
       if element.matchesList(scope, selectors):
-        this.snapshot.add(element.asNode)
-  return ctx.toJSNew(this)
+        if nodes == nil:
+          return ctx.toJS(element)
+        nodes.snapshot.add(element.asNode)
+  if all:
+    return ctx.toJSNew(nodes)
+  return JS_NULL
 
 proc getChildrenOf(node: ParentNode; name: CollectionName;
     mode: CollectionMode; tags: varargs[TagType]): HTMLCollection =
@@ -3403,20 +3246,12 @@ jsClassDef(CharacterData):
   proc nextElementSibling(this: CharacterData): Element {.jsfget.} =
     return this.asNode.nextElementSiblingImpl
 
-  proc before(ctx: JSContext; this: CharacterData;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.beforeImpl(this.asNode, nodes)
-
-  proc after(ctx: JSContext; this: CharacterData; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.afterImpl(this.asNode, nodes)
-
-  proc replaceWith(ctx: JSContext; this: CharacterData;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceWithImpl(this.asNode, nodes)
-
-  proc remove(ctx: JSContext; this: CharacterData) {.jsfunc.} =
-    this.asNode.remove(ctx)
+  proc childNodeFunc(ctx: JSContext; this: CharacterData;
+      m: ChildNodeInsertMagic; nodes: varargs[JSValueConst]): JSValue
+      {.jsmfunc("before", cnimBefore), jsmfunc("after", cnimAfter),
+      jsmfunc("replaceWith", cnimReplaceWith),
+      jsmfunc("remove", cnimRemove).} =
+    this.asNode.childNodeFunc(ctx, m, nodes)
 
 # Text
 jsClassPublicDef(Text):
@@ -3481,25 +3316,16 @@ jsClassDef(DocumentFragment):
   proc childElementCount(this: DocumentFragment): uint32 {.jsfget.} =
     return this.asParentNode.childElementCountImpl
 
-  proc querySelector(ctx: JSContext; this: DocumentFragment; q: DOMString):
-      JSValue {.jsfunc.} =
-    ctx.querySelectorImpl(this.asParentNode, q)
+  proc querySelector(ctx: JSContext; this: DocumentFragment; all: bool;
+      q: DOMString): JSValue {.jsmfunc("querySelector", false),
+      jsmfunc("querySelectorAll", true).} =
+    this.asParentNode.querySelector(ctx, all, q)
 
-  proc querySelectorAll(ctx: JSContext; this: DocumentFragment; q: DOMString):
-      JSValue {.jsfunc.} =
-    ctx.querySelectorAllImpl(this.asParentNode, q)
-
-  proc prepend(ctx: JSContext; this: DocumentFragment;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.prependImpl(this.asParentNode, nodes)
-
-  proc append(ctx: JSContext; this: DocumentFragment;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.appendImpl(this.asParentNode, nodes)
-
-  proc replaceChildren(ctx: JSContext; this: DocumentFragment;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceChildrenImpl(this.asParentNode, nodes)
+  proc parentNodeInsert(ctx: JSContext; this: DocumentFragment;
+      m: ParentNodeInsertMagic; nodes: varargs[JSValueConst]): JSValue
+      {.jsmfunc("prepend", pnimPrepend), jsmfunc("append", pnimAppend),
+      jsmfunc("replaceChildren", pnimReplaceChildren).} =
+    this.asParentNode.parentNodeInsert(ctx, m, nodes)
 
   proc moveBefore(ctx: JSContext; this: DocumentFragment;
       node: Node; child: NodeNil): JSValue {.jsfunc.} =
@@ -3708,6 +3534,10 @@ proc baseURL*(document: Document): URL =
 proc parseURL0*(document: Document; s: Str): URL =
   return parseURL0(s, document.baseURL, document.charset)
 
+proc parseURL0Document(document: EventTarget; s: Str): URL {.
+    exportc: "cha_$1".} =
+  (document as Document).parseURL0(s)
+
 proc invalidateCollections*(document: Document) =
   for collection in document.liveCollections:
     if collection != nil and cast[CollectionLike](collection) of Collection:
@@ -3819,34 +3649,37 @@ proc reflectEvent(document: Document; target: EventTarget;
 
 proc applyUASheet*(document: Document) =
   const ua = str(staticRead"res/ua.css")
-  let sheet = parseStylesheet(ua, str(""), URL(nil),
-    addr document.window.settings, coUserAgent, CAtomNull)
+  let sheet = parseStylesheet(ua, str(""), URL(nil), document.window.settings,
+    coUserAgent, CAtomNull)
   document.uaSheetsHead = sheet
-  if document.documentElement != nil:
-    document.documentElement.invalidate()
+  let root = document.asParentNode.firstElementChild
+  if root != nil:
+    root.invalidate()
 
 proc applyQuirksSheet*(document: Document) =
   if document.window == nil:
     return
   const quirks = str(staticRead"res/quirk.css")
   let sheet = parseStylesheet(quirks, str(""), URL(nil),
-    addr document.window.settings, coUserAgent, CAtomNull)
+    document.window.settings, coUserAgent, CAtomNull)
   document.uaSheetsHead.next = sheet
-  if document.documentElement != nil:
-    document.documentElement.invalidate()
+  let root = document.asParentNode.firstElementChild
+  if root != nil:
+    root.invalidate()
 
 proc applyUserSheets*(document: Document; user: openArray[Str]) =
   var tail: CSSStylesheet
   for s in user:
-    let sheet = parseStylesheet(s, str(""), URL(nil),
-      addr document.window.settings, coUser, CAtomNull)
+    let sheet = parseStylesheet(s, str(""), URL(nil), document.window.settings,
+      coUser, CAtomNull)
     if tail != nil:
       tail.next = sheet
     else:
       document.userSheetsHead = sheet
     tail = sheet
-  if document.documentElement != nil:
-    document.documentElement.invalidate()
+  let root = document.asParentNode.firstElementChild
+  if root != nil:
+    root.invalidate()
 
 proc getRuleMap*(root: RootNode; document: Document): CSSRuleMap =
   if root.ruleMap == nil:
@@ -3919,7 +3752,8 @@ jsClassPublicDef(Document):
       document.implementation = ?ctx.newDOMImplementation(document)
     return JS_DupValue(ctx, document.implementation.value)
 
-  proc firstElementChild(this: Document): Element {.jsfget.} =
+  proc firstElementChild(this: Document): Element {.jsfget,
+      jsfget: "documentElement".} =
     return this.asParentNode.firstElementChild
 
   proc lastElementChild(this: Document): Element {.jsfget.} =
@@ -4062,7 +3896,7 @@ jsClassPublicDef(Document):
     return JS_UNDEFINED
 
   proc head(document: Document): HTMLHeadElement {.jsfget.} =
-    let html = document.documentElement
+    let html = document.asParentNode.firstElementChild
     if html != nil:
       for element in html.asParentNode.elementList:
         let head = element as HTMLHeadElement
@@ -4071,7 +3905,7 @@ jsClassPublicDef(Document):
     HTMLHeadElement(nil)
 
   proc body(document: Document): HTMLElement {.jsfget.} =
-    let html = document.documentElement
+    let html = document.asParentNode.firstElementChild
     if html != nil:
       for element in html.asParentNode.elementList:
         if element.tagType in {ttBody, ttFrameset}:
@@ -4097,7 +3931,7 @@ jsClassPublicDef(Document):
       body.setAttr(ctx, magic, DOMString(s))
 
   proc title*(document: Document): Str {.jsfget.} =
-    let root = document.documentElement
+    let root = document.asParentNode.firstElementChild
     let title = if root != nil and root.tagType(satNamespaceSVG) == ttSvg:
       root.asParentNode.findFirstChildOf(satTitle, satNamespaceSVG)
     else:
@@ -4108,7 +3942,7 @@ jsClassPublicDef(Document):
 
   proc setTitle(ctx: JSContext; document: Document; ds: DOMString) {.
       jsfset: "title".} =
-    let root = document.documentElement
+    let root = document.asParentNode.firstElementChild
     var title = if root != nil and root.tagType(satNamespaceSVG) == ttSvg:
       root.asParentNode.findFirstChildOf(satTitle, satNamespaceSVG)
     elif root != nil and root.namespaceURI == satNamespaceHTML:
@@ -4170,13 +4004,10 @@ jsClassPublicDef(Document):
   proc children(this: Document): HTMLCollection {.jsnfget.} =
     this.asParentNode.childrenImpl
 
-  proc querySelector(ctx: JSContext; this: Document; q: DOMString): JSValue
-      {.jsfunc.} =
-    ctx.querySelectorImpl(this.asParentNode, q)
-
-  proc querySelectorAll(ctx: JSContext; this: Document; q: DOMString): JSValue
-      {.jsfunc.} =
-    ctx.querySelectorAllImpl(this.asParentNode, q)
+  proc querySelector(ctx: JSContext; this: Document; all: bool; q: DOMString):
+      JSValue {.jsmfunc("querySelector", false),
+      jsmfunc("querySelectorAll", true).} =
+    this.asParentNode.querySelector(ctx, all, q)
 
   #TODO options/custom elements
   proc createElement(ctx: JSContext; document: Document; localName: DOMString):
@@ -4210,17 +4041,11 @@ jsClassPublicDef(Document):
       jsnfunc.} =
     jsNew TextObj(internalNext: document.asNode, data: data)
 
-  proc prepend(ctx: JSContext; this: Document; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.prependImpl(this.asParentNode, nodes)
-
-  proc append(ctx: JSContext; this: Document; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.appendImpl(this.asParentNode, nodes)
-
-  proc replaceChildren(ctx: JSContext; this: Document;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceChildrenImpl(this.asParentNode, nodes)
+  proc parentNodeInsert(ctx: JSContext; this: Document;
+      m: ParentNodeInsertMagic; nodes: varargs[JSValueConst]): JSValue
+      {.jsmfunc("prepend", pnimPrepend), jsmfunc("append", pnimAppend),
+      jsmfunc("replaceChildren", pnimReplaceChildren).} =
+    this.asParentNode.parentNodeInsert(ctx, m, nodes)
 
   proc moveBefore(ctx: JSContext; this: Document; node: Node; child: NodeNil):
       JSValue {.jsfunc.} =
@@ -4265,9 +4090,6 @@ jsClassPublicDef(Document):
   proc doctype(document: Document): DocumentType {.jsfget.} =
     document.asParentNode.firstChild as DocumentType
 
-  proc documentElement*(document: Document): Element {.jsfget.} =
-    return document.firstElementChild()
-
   proc scrollingElement(document: Document): Element {.jsfget.} =
     let window = document.window
     if document.quirksMode == qmQuirks and window != nil and
@@ -4287,7 +4109,7 @@ jsClassPublicDef(Document):
             (parent.computed{"overflow-y"} in NoScroll2 or
             body.computed{"overflow-y"} in NoScroll):
           return body
-    document.documentElement
+    document.asParentNode.firstElementChild
 
   proc names(ctx: JSContext; document: Document): JSPropertyEnumList
       {.jspropnames.} =
@@ -4472,20 +4294,12 @@ jsClassDef(DocumentType):
   jsget DocumentType, publicId
   jsget DocumentType, systemId
 
-  proc before(ctx: JSContext; this: DocumentType;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.beforeImpl(this.asNode, nodes)
-
-  proc after(ctx: JSContext; this: DocumentType; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.afterImpl(this.asNode, nodes)
-
-  proc replaceWith(ctx: JSContext; this: DocumentType;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceWithImpl(this.asNode, nodes)
-
-  proc remove(ctx: JSContext; this: DocumentType) {.jsfunc.} =
-    this.asNode.remove(ctx)
+  proc childNodeFunc(ctx: JSContext; this: DocumentType;
+      m: ChildNodeInsertMagic; nodes: varargs[JSValueConst]): JSValue
+      {.jsmfunc("before", cnimBefore), jsmfunc("after", cnimAfter),
+      jsmfunc("replaceWith", cnimReplaceWith),
+      jsmfunc("remove", cnimRemove).} =
+    this.asNode.childNodeFunc(ctx, m, nodes)
 
 # NodeIterator
 jsClassDef(NodeIteratorLike): # fake class
@@ -5202,9 +5016,6 @@ proc attr*(element: Element; s: CAtom): Str =
     return element.attrs[u].value
   str("")
 
-proc attr*(element: Element; s: StaticAtom): Str =
-  return element.attr(s.view())
-
 proc attrl*(element: Element; s: StaticAtom): Opt[int32] =
   return parseInt32(element.attr(s).toOpenArray())
 
@@ -5231,8 +5042,8 @@ proc attrdgz(element: Element; name: StaticAtom): Opt[float64] =
     return err()
   ok(d)
 
-proc attrb*(element: Element; at: StaticAtom): bool =
-  return element.attrb(at.view())
+proc attrb*(element: Element; name: StaticAtom): bool =
+  return element.attrb(name.view())
 
 proc nextDisplayedElement(element: Element): Element =
   var node = element.asNode.nextDescendant(Node(nil))
@@ -5404,9 +5215,7 @@ proc reflectTokens*(element: Element; arr: var DOMTokenArray; name: StaticAtom;
     arr = newDOMTokenArray(toks)
   let list = element.getAccessor(name) as DOMTokenList
   if list != nil:
-    # arr is guaranteed to outlive the DOMTokenList because the latter
-    # references element
-    list.toks = DOMTokenArrayView(arr)
+    list.toks = arr
 
 proc reflectLocalAttr(element: Element; ctx: JSContext; name: StaticAtom;
     value, oldValue: StrNil) =
@@ -5427,7 +5236,7 @@ proc reflectLocalAttr(element: Element; ctx: JSContext; name: StaticAtom;
           sheet.disabled = disabled
         if connected:
           document.ruleMap = nil
-          let html = document.documentElement
+          let html = document.asParentNode.firstElementChild
           if html != nil:
             html.invalidate()
     elif name == satTitle:
@@ -5901,7 +5710,7 @@ proc getDOMTokenList*(element: Element; arr: DOMTokenArray; name: StaticAtom):
   if list == nil:
     list = jsNew DOMTokenListObj(
       element: element,
-      toks: DOMTokenArrayView(arr)
+      toks: arr
     )
     if list == nil:
       return list
@@ -5991,9 +5800,8 @@ jsClassPublicDef(Element):
         element.addAccessor(map.asElementAccessor, satAttributes)
     map
 
-  proc attrb*(element: Element; qualifiedName: CAtom): bool
-      {.jsfunc: "hasAttribute".} =
-    return element.findAttr(qualifiedName) != uint32.high
+  proc attrb*(element: Element; name: CAtom): bool {.jsfunc: "hasAttribute".} =
+    element.findAttr(name) != uint32.high
 
   proc hasAttributeNS(element: Element; namespace: CAtomNullable;
       localName: CAtom): bool {.jsfunc.} =
@@ -6056,20 +5864,12 @@ jsClassPublicDef(Element):
   proc nextElementSibling*(element: Element): Element {.jsfget.} =
     return element.asNode.nextElementSiblingImpl
 
-  proc before(ctx: JSContext; this: Element; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.beforeImpl(this.asNode, nodes)
-
-  proc after(ctx: JSContext; this: Element; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.afterImpl(this.asNode, nodes)
-
-  proc replaceWith(ctx: JSContext; this: Element;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceWithImpl(this.asNode, nodes)
-
-  proc remove(ctx: JSContext; this: Element) {.jsfunc.} =
-    this.asNode.remove(ctx)
+  proc childNodeFunc(ctx: JSContext; this: Element;
+      m: ChildNodeInsertMagic; nodes: varargs[JSValueConst]): JSValue
+      {.jsmfunc("before", cnimBefore), jsmfunc("after", cnimAfter),
+      jsmfunc("replaceWith", cnimReplaceWith),
+      jsmfunc("remove", cnimRemove).} =
+    this.asNode.childNodeFunc(ctx, m, nodes)
 
   proc scrollTo(element: Element) {.jsfunc.} =
     discard #TODO maybe in app mode?
@@ -6208,25 +6008,16 @@ jsClassPublicDef(Element):
       return int32(rect.height)
     0
 
-  proc querySelector(ctx: JSContext; this: Element; q: DOMString): JSValue
-      {.jsfunc.} =
-    ctx.querySelectorImpl(this.asParentNode, q)
+  proc querySelector(ctx: JSContext; this: Element; all: bool; q: DOMString):
+      JSValue {.jsmfunc("querySelector", false),
+      jsmfunc("querySelectorAll", true).} =
+    this.asParentNode.querySelector(ctx, all, q)
 
-  proc querySelectorAll(ctx: JSContext; this: Element; q: DOMString): JSValue
-      {.jsfunc.} =
-    ctx.querySelectorAllImpl(this.asParentNode, q)
-
-  proc prepend(ctx: JSContext; this: Element; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.prependImpl(this.asParentNode, nodes)
-
-  proc append(ctx: JSContext; this: Element; nodes: varargs[JSValueConst]):
-      JSValue {.jsfunc.} =
-    ctx.appendImpl(this.asParentNode, nodes)
-
-  proc replaceChildren(ctx: JSContext; this: Element;
-      nodes: varargs[JSValueConst]): JSValue {.jsfunc.} =
-    ctx.replaceChildrenImpl(this.asParentNode, nodes)
+  proc parentNodeInsert(ctx: JSContext; this: Element; m: ParentNodeInsertMagic;
+      nodes: varargs[JSValueConst]): JSValue {.jsmfunc("prepend", pnimPrepend),
+      jsmfunc("append", pnimAppend),
+      jsmfunc("replaceChildren", pnimReplaceChildren).} =
+    this.asParentNode.parentNodeInsert(ctx, m, nodes)
 
   proc moveBefore(ctx: JSContext; this: Element; node: Node; child: NodeNil):
       JSValue {.jsfunc.} =
@@ -6393,9 +6184,9 @@ jsClassPublicDef(Element):
     element.setAttr(ctx, satStyle, s.asDOMString)
 
   #TODO slot should be unscopable
-  proc getAttrMagic(element: Element; magic: StaticAtom): Str {.
+  proc attr*(element: Element; name: StaticAtom): Str {.
       jsmfget("className", satClass), jsmfget("slot", satSlot).} =
-    element.attr(magic)
+    element.attr(name.view())
 
   proc setAttrMagic(ctx: JSContext; element: Element; magic: StaticAtom;
       name: sink DOMString) {.jsmfset("className", satClass),
@@ -7206,65 +6997,55 @@ jsClassDef(HTMLBaseElement):
     return str("")
 
 # <canvas>
-type ToBlobEnv* {.final.} = ref object of BlobOpaque
-  ctx: JSContext
+type ToBlobEnv {.final.} = ref object of BlobOpaque
+  ctx: JSContextTraced
   callback: JSCallback
   isPNG: bool
   this: HTMLCanvasElement
   url: URL
 
-proc mark*(rt: JSRuntime; env: ToBlobEnv; markFunc: JS_MarkFunc) =
-  JS_MarkValue(rt, env.callback, markFunc)
-  rt.markObj(env.this, markFunc)
-  rt.markObj(env.url, markFunc)
-
 proc onFinishToBlob(response: Response; success: bool) =
   let env = ToBlobEnv(response.opaque)
-  let ctx = env.ctx
+  let ctx = move(env.ctx)
   let callback = move(env.callback)
   let this = env.this
   if not success:
-    JS_FreeContext(ctx)
     return
   let blob = response.onFinishBlob()
-  let jsBlob = trace(ctx.toJSNew(blob))
+  let jsBlob = trace(ctx.p.toJSNew(blob))
   if JS_IsException(jsBlob.vc):
-    JS_FreeContext(ctx)
     return
   let window = this.asNode.document.window
   #TODO invoke (with all the ceremony that entails)
-  let res = trace(ctx.call(callback, JS_UNDEFINED.vc, jsBlob.vc))
-  let rt = JS_GetRuntime(ctx)
+  let res = trace(ctx.p.call(callback, JS_UNDEFINED.vc, jsBlob.vc))
+  let rt = JS_GetRuntime(ctx.p)
   let inScript = rt.getOpaque().inScript
   if JS_IsException(res.vc):
     window.console.error(str("Exception in canvas toBlob:"),
-      ctx.getExceptionMsg())
+      ctx.p.getExceptionMsg())
   rt.cleanUpCallback(inScript)
-  JS_FreeContext(ctx)
 
 proc toBlob1(opaque: RootRef; response: Response) =
   let env = ToBlobEnv(opaque)
-  let ctx = env.ctx
   let this = env.this
   if response == nil:
+    let ctx = move(env.ctx)
     let callback = move(env.callback)
     if not env.isPNG:
       # Redo as PNG.  (Yes, this is spec-mandated.)
-      ctx.toBlob(this, callback, str("image/png"))
+      ctx.p.toBlob(this, callback, str("image/png"))
     else: # the png encoder doesn't work...
       let window = this.asNode.document.window
       window.console.error("missing/broken PNG encoder")
-    JS_FreeContext(ctx)
   else:
     response.onFinish = onFinishToBlob
-    let window = env.ctx.getGlobal()
+    let window = env.ctx.p.getGlobal()
     window.loader.blob(response, env)
 
 proc toBlob0(opaque: RootRef; response: Response) =
   let env = ToBlobEnv(opaque)
-  let ctx = env.ctx
   if response == nil:
-    JS_FreeContext(ctx)
+    env.ctx = JSContextTraced(nil)
     return
   let this = env.this
   let headers = newHeaders(hgRequest, @{
@@ -7329,7 +7110,7 @@ jsClassDef(HTMLCanvasElement):
       internal = true
     )
     let env = ToBlobEnv(
-      ctx: JS_DupContext(ctx),
+      ctx: ctx.dup(),
       callback: callback,
       isPNG: contentType == "image/png",
       this: this,
@@ -7507,7 +7288,7 @@ proc insertSheet(this: SheetElement) =
       else:
         root.ruleMap = nil
     if root.asNode.isConnected():
-      let html = root.asNode.document.documentElement
+      let html = root.asNode.document.asParentNode.firstElementChild
       if html != nil:
         html.invalidate()
 
@@ -7525,7 +7306,7 @@ proc removeSheet(this: SheetElement; oldRootNode: RootNode) =
       oldRootNode.ruleMap = nil
     this.sheetHead.prev = nil
     this.sheetTail.next = nil
-    let html = oldRootNode.asNode.document.documentElement
+    let html = oldRootNode.asNode.document.asParentNode.firstElementChild
     if html != nil:
       html.invalidate()
 
@@ -7580,8 +7361,7 @@ proc updateSheet*(this: HTMLStyleElement) =
   let window = document.window
   if window != nil:
     window.parseStylesheet(this.asSheetElement, this.asNode.textContent.asStr,
-      document.baseURL, DefaultCharset, CAtomNull, updateSheetFinish,
-      nil, 0)
+      document.baseURL, DefaultCharset, CAtomNull, updateSheetFinish, nil, 0)
 
 jsClassPublicDef(HTMLStyleElement):
   jsextends SheetElementDef
@@ -7630,7 +7410,7 @@ proc fetchClassicScript(element: HTMLScriptElement; url: URL;
     return Response(nil)
   let window = element.asNode.document.window
   let request = createPotentialCORSRequest(url, rdScript, cors)
-  request.client = window.settings
+  request.client = window.asRootRef
   return window.loader.doRequest(request)
 
 #TODO settings object
@@ -7684,7 +7464,7 @@ proc fetchDescendantsAndLink(element: HTMLScriptElement; script: Script;
     rt.cleanUpScript(inScript)
 
 type
-  FetchModuleEnv* {.final.} = ref object of BlobOpaque
+  FetchModuleEnv {.final.} = ref object of BlobOpaque
     window: Window
     element: HTMLScriptElement
     settings: EnvironmentSettings
@@ -7693,11 +7473,6 @@ type
     referrerPolicy: Opt[ReferrerPolicy]
     onComplete: OnCompleteProc
     options: ScriptOptions
-
-proc mark*(rt: JSRuntime; env: FetchModuleEnv; markFunc: JS_MarkFunc) =
-  rt.markObj(env.url, markFunc)
-  rt.markObj(env.window, markFunc)
-  rt.markObj(env.element, markFunc)
 
 proc onFinishFetchModule(response: Response; success: bool) =
   let env = FetchModuleEnv(response.opaque)
@@ -8020,7 +7795,7 @@ jsClassDef(HTMLTableElement):
       return JS_ThrowTypeError(ctx, "%s tag expected", cstring($tagType))
     let old = this.asParentNode.findFirstChildOf(tagType)
     if old != nil:
-      ctx.remove(old)
+      old.asNode.remove(ctx)
     if sect == nil:
       return JS_UNDEFINED
     ctx.insertBeforeUndefined(this.asParentNode, HTMLElement(sect).asNode,
@@ -8054,7 +7829,7 @@ jsClassDef(HTMLTableElement):
         jsmfunc("deleteTFoot", ttTfoot).} =
     let element = this.asParentNode.findFirstChildOf(tag)
     if element != nil:
-      ctx.remove(element)
+      element.asNode.remove(ctx)
 
   proc insertRow(ctx: JSContext; this: HTMLTableElement; index: int32 = -1):
       Opt[HTMLElement] {.jsfunc.} =

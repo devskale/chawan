@@ -2,7 +2,7 @@
 
 import html/catom
 import html/domexception
-import html/script
+import io/console
 import js/fromjs
 import js/jsbind
 import js/jsnull
@@ -699,12 +699,15 @@ jsClassDef(MutationObserver):
 
   proc disconnect(this: MutationObserver) {.jsfunc.} =
     for node in this.nodes:
-      var it = node[].eventListener
+      let node {.cursor.} = node[]
+      if node == nil:
+        continue
+      var it = node.eventListener
       var prev: EventListener = nil
       while it != nil:
         if it.t == eltMutationObserver and it.observer == this:
           if prev == nil:
-            node[].eventListener = it.next
+            node.eventListener = it.next
           else:
             prev.next = it.next
         prev = it

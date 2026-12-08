@@ -23,6 +23,7 @@ import html/dom
 import html/env
 import html/event
 import html/form
+import html/window
 import html/xml
 import io/chafile
 import io/console
@@ -109,7 +110,7 @@ iterator handles(bc: BufferContext): PagerHandle =
     it = it.next
 
 template document(bc: BufferContext): Document =
-  bc.window[].document
+  bc.window.document
 
 template withPacketWriterReturnEOF(stream: PosixStream; w, body: untyped) =
   stream.withPacketWriter w:
@@ -518,7 +519,7 @@ proc maybeReshape(bc: BufferContext; suppressFouc = false) =
   let document = bc.document
   if document == nil or not document.invalid:
     return # not parsed yet, or no change between previous layout
-  let rootElement = document.documentElement
+  let rootElement = document.asParentNode.firstElementChild
   if rootElement == nil:
     # lost all elements (e.g. document.documentElement.remove() called)
     bc.lines.setLen(0)
@@ -881,8 +882,10 @@ proc getTitle(bc: BufferContext; handle: PagerHandle): Str {.proxy: pfTask.} =
   return str("")
 
 proc forceReshape(bc: BufferContext; handle: PagerHandle) {.proxy.} =
-  if bc.document != nil and bc.document.documentElement != nil:
-    bc.document.documentElement.invalidate()
+  if bc.document != nil:
+    let root = bc.document.asParentNode.firstElementChild
+    if root != nil:
+      root.invalidate()
   bc.rootBox = nil
   if bc.document != nil:
     bc.document.invalid = true
@@ -1728,8 +1731,17 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
     )
     bc.linkHintChars = new(seq[uint32])
     bc.linkHintChars[] = linkHintChars
+    if config.scripting != smFalse:
+      ctx = rt.newJSContext()
+    else:
+      ctx = rt.newDummyContext()
+    if ctx == nil or ctx.addWindow().isErr:
+      discard chaStderr.writeLine("failed to initialize window")
+      if ctx != nil:
+        discard chaStderr.writeLine(ctx.getExceptionMsg())
+      quit(1)
     bc.window = newWindow(
-      rt,
+      ctx,
       config.scripting,
       config.images,
       config.styling,
@@ -1745,6 +1757,12 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
       contentType,
       history
     )
+    if bc.window == nil or bc.window.addScripting(ctx, url).isErr:
+      discard chaStderr.writeLine("failed to initialize JS")
+      if bc.window != nil:
+        discard chaStderr.writeLine(ctx.getExceptionMsg())
+      quit(1)
+    rt.getOpaque().logExceptionCb = logException
     bc.window.bc = bc
     bc.charset = bc.charsetStack.pop()
     istream.setBlocking(false)
@@ -1761,9 +1779,11 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
     bc.document.applyUserSheets(bc.config.userStyle)
     bc.runBuffer()
     bc.window.bc = nil # break cycle
-    ctx = bc.window.jsctx
+  # break up cycles
   deinitCAtomFactory()
   history.clear()
+  for it in loader.data:
+    loader.unset(it)
   let rt = JS_GetRuntime(ctx)
   ctx.logPromises(chaStderr)
   ctx.free()
