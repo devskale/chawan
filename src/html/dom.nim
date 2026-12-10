@@ -314,10 +314,18 @@ type
     node: JSWeakRef[NodeObj] # key
     slot: JSWeakRef[HTMLSlotElementObj]
 
+  ElementIdMapType = enum
+    eimtId, eimtName
+
+  ElementIdMapItem = object
+    t: ElementIdMapType
+    element: JSWeakRef[ElementObj]
+
   RootNode* = JSRef[RootNodeObj]
 
   RootNodeObj = object of ParentNodeObj
-    elementIdMap: seq[ptr ElementObj]
+    elementIdMap: seq[ElementIdMapItem] # map for id -> element (also
+                                        # name -> element for some tag types)
     elementIdMapLoad: int
     authorSheetsHead: CSSStylesheet
     ruleMap: CSSRuleMap
@@ -371,7 +379,8 @@ type
     renderBlockingElements: seq[JSWeakRef[ElementObj]]
     uaSheetsHead: CSSStylesheet
     userSheetsHead: CSSStylesheet
-    sheetTitle: Str
+    defaultSheetTitle: Str
+    sheetTitle*: Str
     parser*: RootRef
     liveCollections: seq[ptr CollectionLikeObj]
     liveCollectionsLoad: int
@@ -648,6 +657,7 @@ proc rootNode*(node: Node): Node
 proc serializeFragment(res: var Growbuf; node: Node; writeShadow: bool)
 proc serializeFragmentInner*(res: var Growbuf; child: Node; parentType: TagType;
   writeShadow: bool)
+proc document*(node: Node): Document
 
 proc getChildList*(node: ParentNode): seq[Node]
 proc insert*(parent: ParentNode; ctx: JSContext; node, before: Node;
@@ -730,6 +740,7 @@ proc tagType*(element: HTMLElement): TagType
 proc insertSheet(this: SheetElement)
 proc removeSheet(this: SheetElement; oldRootNode: RootNode)
 proc updateSheet(this: SheetElement; head, tail: CSSStylesheet)
+proc updateDisabled(this: SheetElement)
 proc toBlob(ctx: JSContext; this: HTMLCanvasElement; callback: JSCallback;
   contentType = str("image/png"); qualityVal = JS_UNDEFINED.vc)
 proc getImageRect(this: HTMLImageElement): tuple[w, h: float64]
@@ -763,7 +774,6 @@ proc getClassID(t: typedesc[DocumentFragment]): JSClassID
 proc getClassID(t: typedesc[DocumentType]): JSClassID
 proc getClassID(t: typedesc[HTMLAllCollection]): JSClassID
 proc getClassID(t: typedesc[HTMLHeadElement]): JSClassID
-proc getClassID(t: typedesc[HTMLLinkElement]): JSClassID
 proc getClassID(t: typedesc[HTMLSlotElement]): JSClassID
 proc getClassID(t: typedesc[HTMLTableRowElement]): JSClassID
 proc getClassID(t: typedesc[HTMLTableSectionElement]): JSClassID
@@ -779,6 +789,7 @@ proc getClassID*(t: typedesc[HTMLCanvasElement]): JSClassID
 proc getClassID*(t: typedesc[HTMLCollection]): JSClassID
 proc getClassID*(t: typedesc[HTMLElement]): JSClassID
 proc getClassID*(t: typedesc[HTMLImageElement]): JSClassID
+proc getClassID*(t: typedesc[HTMLLinkElement]): JSClassID
 proc getClassID*(t: typedesc[HTMLScriptElement]): JSClassID
 proc getClassID*(t: typedesc[HTMLStyleElement]): JSClassID
 proc getClassID*(t: typedesc[HTMLTemplateElement]): JSClassID
@@ -795,7 +806,7 @@ proc matchesList(element, scope: Element; cxsels: SelectorList): bool {.
 proc parseHTMLFragment(ctx: JSContext; element: Element; s: openArray[char]):
   seq[Node] {.importc: "cha_$1".}
 proc parseDocumentWriteChunk(wrapper: RootRef) {.importc: "cha_$1".}
-proc applyStyle(element: Element) {.importc: "cha_$1".}
+proc applyStyle(element: Element; window: Window) {.importc: "cha_$1".}
 proc getClientRects(element: Element; firstOnly, blockOnly: bool): seq[DOMRect]
   {.importc: "cha_$1".}
 proc ensureLayout(bc: RootRef; element: Element) {.importc: "cha_$1".}
@@ -963,7 +974,7 @@ iterator descendantsIncl(node: ParentNode): Node {.inline.} =
     yield it
     it = it.nextDescendant(node.asNode)
 
-iterator descendantsShadowIncl(node: Node): Node {.inline.} =
+iterator descendantsShadowIncl*(node: Node): Node {.inline.} =
   var it = node
   while it != nil:
     yield it
@@ -979,13 +990,6 @@ iterator elementDescendants*(node: ParentNode; tag: TagType): HTMLElement
   for desc in node.descendants:
     if (let desc = desc as HTMLElement; desc != nil):
       if desc.tagType == tag:
-        yield desc
-
-iterator elementDescendants(node: ParentNode; tag: set[TagType]): HTMLElement
-    {.inline.} =
-  for desc in node.descendants:
-    if (let desc = desc as HTMLElement; desc != nil):
-      if desc.tagType in tag:
         yield desc
 
 iterator displayedElements*(window: Window): Element {.inline.} =
@@ -1229,16 +1233,17 @@ proc loadLinkFinish(window: Window; this: SheetElement;
       sheet.media = media
   window.sheetLoaded()
 
-proc loadLink(window: Window; link: HTMLLinkElement) =
-  if not window.settings.styling or
+proc loadLink*(window: Window; link: HTMLLinkElement) =
+  if link.fetchStarted or not window.settings.styling or
       not link.relList.containsIgnoreCase(satStylesheet) or
-      link.fetchStarted or link.isDisabled():
+      not link.enabled.get(true):
+    link.asSheetElement.updateDisabled()
     return
   link.fetchStarted = true
   let href = link.asElement.attr(satHref)
   if href == "":
     return
-  let url = window.document.parseURL0(href)
+  let url = link.asNode.document.parseURL0(href)
   if url != nil:
     inc window.remoteSheetNum
     window.loadSheet(link.asSheetElement, url, loadLinkFinish)
@@ -2021,10 +2026,9 @@ proc removeImpl(parent: ParentNode; ctx: JSContext; node: Node;
         slotRemoved = true
         slot.assignSlottables(node as ShadowRoot)
       if oldRootDocumentLike != nil:
-        if element.id != satUempty:
         # try to remove from the old root; this might not do anything if
         # this is a descendant of a shadow root
-          oldRootDocumentLike.removeElementId(element)
+        oldRootDocumentLike.removeElementId(element)
         oldRootDocumentLike.applyStyleDependencies(element,
           DependencyInfo.default)
       element.removingSteps(oldRootDocumentLike)
@@ -2927,10 +2931,9 @@ proc insert1(parent: ParentNode; ctx: JSContext; node, before: Node;
       last.internalNext = rootNode
     if (let element = desc as Element; element != nil):
       slotInserted = slotInserted or element.tagType == ttSlot
-      if element.id != satUempty:
-        if element.asNode.rootNode == rootDocumentLike.asNode:
-          # rootNode cannot be nil, so neither can rootDocumentLike here
-          rootDocumentLike.addElementId(element)
+      if element.asNode.rootNode == rootDocumentLike.asNode:
+        # rootNode cannot be nil, so neither can rootDocumentLike here
+        rootDocumentLike.addElementId(element)
       element.insertionSteps(ctx, postConnectionNodes)
       if element.custom == cesCustom:
         #TODO append parentDocument to element custom registry
@@ -3094,49 +3097,68 @@ jsClassPublicDef(ParentNode): # fake class
   jsextends NodeDef
 
 # RootNode
-proc addElementId0(this: RootNode; element: ptr ElementObj) =
+proc tabHashFast(item: ElementIdMapItem): Hash =
+  case item.t
+  of eimtId: item.element[].id.hash()
+  of eimtName: item.element[].name.hash()
+
+proc tabIsEmpty(item: ElementIdMapItem): bool =
+  item.element.fastEq(nil)
+
+proc atom(item: ElementIdMapItem): uint32 =
+  case item.t
+  of eimtId: uint32(item.element[].id)
+  of eimtName: uint32(item.element[].name)
+
+proc tabKeyEq(item: ElementIdMapItem; id: CAtom): bool =
+  item.atom == uint32(id)
+
+proc tabKeyEq(a, b: ElementIdMapItem): bool =
+  a.t == b.t and a.element == b.element
+
+proc addElementId0(this: RootNode; item: sink ElementIdMapItem) =
   let mask = this.elementIdMap.len - 1
-  var element = element
-  let hcache = element.id.hash()
+  var item = item
+  let hcache = tabHashFast(item)
   var home = hcache and mask
   for i, it in this.elementIdMap.mtabPairs(hcache):
-    if it == nil:
-      it = element
+    if tabIsEmpty(it):
+      it = item
       break
     # if either
     # * "it"'s id is closer to its home than element's id
     # * or if "it" has the same id as element, but element comes earlier
     # then swap out "it" for element.
-    let ihash = it.id.hash()
+    let ihash = tabHashFast(it)
     if tabSwap(home, ihash, i, mask) or
-        it.id == element.id and Element(element).precedes(Element(it)):
-      swap(it, element)
+        it.atom == item.atom and item.element[].precedes(it.element[]):
+      swap(it, item)
       home = ihash and mask
 
-proc addElementId(this: RootNode; element: Element) =
+# elements whose name prop is cached in elementIdMap
+# (note: it also includes a[name] for faster fragment matching)
+const NamePropElements = {ttEmbed, ttForm, ttImg, ttObject, ttA}
+
+proc addElementId(this: RootNode; t: ElementIdMapType; element: Element) =
   let oldLoad = this.elementIdMapLoad
   for it in this.elementIdMap.prepareTableAdd(oldLoad, init = 32):
-    if it != nil:
+    if not tabIsEmpty(it):
       this.addElementId0(it)
   inc this.elementIdMapLoad
-  this.addElementId0(addr element[])
+  this.addElementId0(ElementIdMapItem(t: t, element: element.toWeak()))
 
-proc tabHashFast(element: ptr ElementObj): Hash =
-  element.id.hash()
-
-proc tabIsEmpty(element: ptr ElementObj): bool =
-  element == nil
-
-proc tabKeyEq(element: ptr ElementObj; id: CAtom): bool =
-  element.id == id
-
-proc tabKeyEq(a, b: ptr ElementObj): bool =
-  a == b
+proc addElementId(this: RootNode; element: Element) =
+  if element.id != satUempty:
+    this.addElementId(eimtId, element)
+  if element.tagType in NamePropElements and
+      element.name != satUempty and element.name != CAtomNull:
+    this.addElementId(eimtName, element)
 
 proc getElementById*(this: RootNode; id: CAtom): Element =
-  if id != satUempty:
+  if id != CAtomNull and id != satUempty:
     for it in this.elementIdMap.tabGetAll(id):
-      return Element(it)
+      if it.t == eimtId:
+        return it.element[]
   Element(nil)
 
 proc getElementById(this: RootNode; ctx: JSContext; val: JSValueConst):
@@ -3146,9 +3168,16 @@ proc getElementById(this: RootNode; ctx: JSContext; val: JSValueConst):
   ?ctx.fromJSView(atom, id)
   ctx.toJS(this.getElementById(id.view()))
 
+proc removeElementId(this: RootNode; t: ElementIdMapType; element: Element) =
+  let item = ElementIdMapItem(t: t, element: element.toWeak())
+  tabDelImpl(this.elementIdMap, this.elementIdMapLoad, item, tabHashFast(item))
+
 proc removeElementId(this: RootNode; element: Element) =
-  tabDelImpl(this.elementIdMap, this.elementIdMapLoad, addr element[],
-    element.id.hash())
+  if element.id != satUempty:
+    this.removeElementId(eimtId, element)
+  if element.tagType in NamePropElements and
+      element.name != satUempty and element.name != CAtomNull:
+    this.removeElementId(eimtName, element)
 
 proc tabKeyEq(item: SlotMapItem; node: Node): bool =
   # note: we depend on fastEq returning false for dead weak refs here
@@ -3604,25 +3633,32 @@ proc scriptingEnabled*(document: Document): bool =
     return false
   return document.window.settings.scripting != smFalse
 
-proc getElementsById*(document: Document; id: CAtom): JSRootRef =
-  # for WindowProperties
-  #TODO should also return img[name]
+proc getElementsById*(document: Document; id: CAtom; nameOnly: bool):
+    JSRootRef =
+  # for WindowProperties & Document properties
   if id != satUempty and document.elementIdMap.len > 0:
     let mask = document.elementIdMap.len - 1
     let hcache = id.hash()
     for i, it in document.elementIdMap.tabPairs(hcache):
-      if it == nil:
+      if tabIsEmpty(it):
         break
-      if it.id == id:
-        let next = document.elementIdMap[(i + 1) and mask]
-        if next != nil and next.id == id:
+      let element {.cursor.} = it.element[]
+      if nameOnly and it.t == eimtId and
+          (element.tagType != ttImg or element.name == satUempty or
+            element.name == CAtomNull):
+        continue
+      if tabKeyEq(it, id) and (it.t == eimtId or element.tagType != ttA):
+        let next {.cursor.} = document.elementIdMap[(i + 1) and mask]
+        if not tabIsEmpty(next) and tabKeyEq(next, id):
           # sad, but what can you do
           let collection = newHTMLCollection(
             document.asNode,
             match = proc(this: Collection; node: Node): bool {.nimcall.} =
               let element = node as Element
               if element != nil:
-                return element.id == this.atoms[0]
+                return element.id == this.atoms[0] or
+                  element.tagType in NamePropElements and
+                  element.name == this.atoms[0]
               false,
             cmSubtree,
             cnGetElementsById
@@ -3630,7 +3666,7 @@ proc getElementsById*(document: Document; id: CAtom): JSRootRef =
           if collection != nil:
             collection.atoms = newDOMTokenArray(id)
           return collection.asRootRef
-        return cast[Element](it).asRootRef
+        return it.element[].asRootRef
   JSRootRef(nil)
 
 proc baseURL*(document: Document): URL =
@@ -3798,7 +3834,8 @@ proc applyUserSheets*(document: Document; user: openArray[Str]) =
   if root != nil:
     root.invalidate()
 
-proc getRuleMap*(root: RootNode; document: Document): CSSRuleMap =
+proc getRuleMap*(document: Document; root: RootNode; window: Window):
+    lent CSSRuleMap =
   if root.ruleMap == nil:
     let map = newCSSRuleMap(document.quirksMode == qmQuirks)
     var sheet = document.uaSheetsHead
@@ -3818,14 +3855,17 @@ proc getRuleMap*(root: RootNode; document: Document): CSSRuleMap =
   root.ruleMap
 
 proc findAnchor*(document: Document; id: Str): Element =
-  if id.len == 0:
-    return Element(nil)
-  let id = id.toAtom()
-  for child in document.asParentNode.elementDescendants:
-    if child.id == id:
-      return child
-    if child.tagType == ttA and child.name == id:
-      return child
+  if id.len > 0:
+    let id = id.toAtom()
+    for it in document.elementIdMap.tabGetAll(id):
+      let element {.cursor.} = it.element[]
+      case it.t
+      of eimtId:
+        if element.id == id:
+          return element
+      of eimtName:
+        if element.tagType == ttA and element.name == id:
+          return element
   return Element(nil)
 
 proc findMetaRefresh*(document: Document): HTMLElement =
@@ -3846,6 +3886,36 @@ proc findFirst*(document: Document; tagType: TagType): HTMLElement =
   for element in document.asParentNode.elementDescendants(tagType):
     return element as HTMLElement
   HTMLElement(nil)
+
+proc getStyleSets*(document: Document): seq[Str] =
+  var map = StrMap()
+  var titles: seq[Str] = @[]
+  var sheet = document.authorSheetsHead
+  while sheet != nil:
+    if sheet.title != "" and not map.hasKeyOrPut(StrMapItem(s: sheet.title)):
+      titles.add(sheet.title)
+    sheet = sheet.next
+  if titles.len == 0:
+    titles.add(str(""))
+  # current title
+  titles.add(document.sheetTitle)
+  titles.add(document.defaultSheetTitle)
+  titles
+
+proc setStyleSet*(document: Document; window: Window; s: Str) =
+  if document.sheetTitle != s:
+    document.sheetTitle = s
+    document.ruleMap = nil
+    let html = document.asParentNode.firstElementChild
+    if html != nil:
+      html.invalidate()
+
+proc updateSheetTitle(document: Document; element: Element) =
+  if document.defaultSheetTitle == "":
+    let title = element.attr(satTitle)
+    document.defaultSheetTitle = title
+    if document.sheetTitle == "":
+      document.sheetTitle = title
 
 jsClassPublicDef(Document):
   jsextends RootNodeDef
@@ -4231,28 +4301,27 @@ jsClassPublicDef(Document):
   proc names(ctx: JSContext; document: Document): JSPropertyEnumList
       {.jspropnames.} =
     var list = newJSPropertyEnumList(ctx, 0)
-    #TODO exposed embed, exposed object
-    const Tags = {ttForm, ttIframe, ttImg}
-    for child in document.asParentNode.elementDescendants(Tags):
-      if child.name != CAtomNull and child.name != satUempty:
-        if child.tagType == ttImg and child.id != satUempty:
-          list.incl(child.id.toStr())
-        list.incl(child.name.toStr())
+    for it in document.elementIdMap:
+      if not tabIsEmpty(it):
+        let element {.cursor.} = it.element[]
+        case it.t
+        of eimtId:
+          if element.tagType == ttImg and
+              element.name != CAtomNull and element.name != satUempty:
+            list.incl(element.id.toStr())
+        of eimtName:
+          if element.tagType != ttA:
+            list.incl(element.name.toStr())
     return list
 
   proc getter(ctx: JSContext; document: Document; atom: JSAtom): JSValue
       {.jsgetownprop.} =
     var id: CAtomRaw
     ?ctx.fromJSView(atom, id)
-    if id != CAtomNull and id != satUempty:
-      #TODO exposed embed, exposed object
-      const Tags = {ttForm, ttIframe, ttImg}
-      for child in document.asParentNode.elementDescendants(Tags):
-        if child.tagType == ttImg and child.id == id and
-            child.name != CAtomNull and child.name != satUempty:
-          return ctx.toJS(child)
-        if child.name == id:
-          return ctx.toJS(child)
+    if id != CAtomNull:
+      let element = document.getElementsById(id.view(), nameOnly = true)
+      if element != nil:
+        return ctx.toJS(element)
     return JS_UNINITIALIZED
 
   proc all(ctx: JSContext; document: Document): JSValue {.jsfget.} =
@@ -5357,7 +5426,7 @@ proc reflectLocalAttr(element: Element; ctx: JSContext; name: StaticAtom;
           if html != nil:
             html.invalidate()
     elif name == satTitle:
-      #TODO update disabled?
+      #TODO update disabled & default sheet title?
       for sheet in link.asSheetElement.sheets:
         sheet.title = value.asStr
     if connected and name in {satHref, satRel, satDisabled}:
@@ -5368,7 +5437,7 @@ proc reflectLocalAttr(element: Element; ctx: JSContext; name: StaticAtom;
   of ttStyle:
     if name == satTitle:
       let element = element as HTMLStyleElement
-      #TODO update disabled?
+      #TODO update disabled & default sheet title?
       for sheet in element.asSheetElement.sheets:
         sheet.title = value.asStr
   of ttA:
@@ -5462,13 +5531,22 @@ proc reflectAttr(element: Element; ctx: JSContext; name: CAtom;
   of satId:
     let root = element.asNode.rootNode as RootNode
     if element.id != satUempty and root != nil:
-      root.removeElementId(element)
+      root.removeElementId(eimtId, element)
     element.id = value.asStr.toAtom()
     if element.id != satUempty and root != nil:
-      root.addElementId(element)
+      root.addElementId(eimtId, element)
   of satName:
+    let root = element.asNode.rootNode as RootNode
+    let nameProp = element.tagType in NamePropElements
+    if nameProp and root != nil:
+      root.removeElementId(eimtName, element)
     let oldName = move(element.name)
+    # Note: we cannot normalize CAtomNull to satUempty here because
+    # document.getElementsByName("") returns elements with an empty name.
     element.name = value.toAtom()
+    if nameProp and element.name != satUempty and element.name != CAtomNull and
+        root != nil:
+      root.addElementId(eimtName, element)
     if (let element = element as HTMLSlotElement; element != nil):
       if oldName != name and (oldName != satUempty or name != CAtomNull) and
           (oldName != CAtomNull or name != satUempty):
@@ -5598,7 +5676,9 @@ proc ensureStyle*(element: Element) =
   # note: it is not valid to call this on disconnected elements
   if element.computed == nil or efRestyle in element.flags:
     element.flags.excl(efRestyle)
-    element.applyStyle()
+    let window = element.asNode.document.window
+    if window != nil:
+      element.applyStyle(window)
 
 proc hasClass*(element: Element; class: CAtom): bool =
   if efQuirks in element.flags:
@@ -5617,11 +5697,11 @@ proc insertionSteps(element: Element; ctx: JSContext;
   of ttLink:
     let link = element as HTMLLinkElement
     let document = link.asNode.document
-    if link.asNode.isConnected() and document.sheetTitle == "" and
+    if link.asNode.isConnected() and document.defaultSheetTitle == "" and
         link.enabled.get(true) and
         link.relList.containsIgnoreCase(satStylesheet) and
         not link.relList.containsIgnoreCase(satAlternate):
-      document.sheetTitle = link.asElement.attr(satTitle)
+      document.updateSheetTitle(link.asElement)
     let window = document.window
     if window != nil:
       window.loadLink(link)
@@ -5634,9 +5714,7 @@ proc insertionSteps(element: Element; ctx: JSContext;
     let style = element as HTMLStyleElement
     if style.asNode.isConnected():
       let document = style.asNode.document
-      let title = style.asElement.attr(satTitle)
-      if document.sheetTitle == "":
-        document.sheetTitle = title
+      document.updateSheetTitle(style.asElement)
       style.updateSheet()
   of ttDetails:
     let u = element.findAttr(satOpen)
@@ -7461,8 +7539,16 @@ proc findNextSheet(this: SheetElement): CSSStylesheet =
   nil
 
 proc isDisabled(this: SheetElement): bool =
-  let link = this as HTMLLinkElement
-  link != nil and link.isDisabled()
+  let document = this.asNode.document
+  let window = document.window
+  if window == nil or not window.settings.styling:
+    return true
+  if (let link = this as HTMLLinkElement; link != nil):
+    return link.isDisabled()
+  else:
+    let style = this as HTMLStyleElement
+    let title = style.asElement.attr(satTitle)
+    return title != "" and title != document.sheetTitle
 
 proc insertSheet(this: SheetElement) =
   let root = this.asNode.rootNode as RootNode
@@ -7513,11 +7599,29 @@ proc updateSheet(this: SheetElement; head, tail: CSSStylesheet) =
   this.sheetTail = tail
   this.insertSheet()
 
+proc updateDisabled(this: SheetElement) =
+  let disabled = this.isDisabled()
+  if this.sheetHead != nil:
+    var invalid = false
+    for sheet in this.sheets:
+      if sheet.disabled != disabled:
+        sheet.disabled = disabled
+        invalid = true
+    if invalid:
+      let document = this.asNode.document
+      document.ruleMap = nil
+      let root = document.asParentNode.firstElementChild
+      if root != nil:
+        root.invalidate()
+
 jsClassDef(SheetElement): # fake class
   jsextends HTMLElementDef
 
 # <link>
 proc isDisabled(link: HTMLLinkElement): bool =
+  let window = link.asNode.document.window
+  if window == nil or not window.settings.styling:
+    return true
   let title = link.asElement.attr(satTitle)
   if title == "":
     return link.relList.containsIgnoreCase(satAlternate) or
@@ -7549,16 +7653,18 @@ proc updateSheetFinish(window: Window; this: SheetElement; res: LoadSheetResult;
     env: ParseSheetEnv; i: int) =
   this.updateSheet(res.head, res.tail)
   if this.asNode.isConnected():
-    let document = this.asNode.document
+    let disabled = this.isDisabled()
     for sheet in this.sheets:
-      sheet.disabled = sheet.title != "" and sheet.title != document.sheetTitle
+      sheet.disabled = disabled
 
 proc updateSheet*(this: HTMLStyleElement) =
   let document = this.asNode.document
   let window = document.window
-  if window != nil:
+  if window != nil and window.settings.styling:
     window.parseStylesheet(this.asSheetElement, this.asNode.textContent.asStr,
       document.baseURL, DefaultCharset, CAtomNull, updateSheetFinish, nil, 0)
+  elif this.sheetHead != nil:
+    this.asSheetElement.updateDisabled()
 
 jsClassPublicDef(HTMLStyleElement):
   jsextends SheetElementDef
