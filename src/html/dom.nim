@@ -173,9 +173,6 @@ type
     SHOW_DOCUMENT_FRAGMENT = 10
     SHOW_NOTATION = 11
 
-  CollectionMatchFun = proc(this: Collection; node: Node): bool {.
-    nimcall, raises: [].}
-
   ParseSheetEnv = ref object
     sheet: CSSStylesheet
     sheets: seq[LoadSheetResult]
@@ -193,7 +190,11 @@ type
     res: LoadSheetResult; env: ParseSheetEnv; i: int) {.  nimcall, raises: [].}
 
   CollectionName* = enum
-    cnUnknown # reserved for unmarked collections
+    cnStatic
+    # node iteration
+    cnNodeIterator
+    cnTreeWalker
+    # live collections
     cnChildren
     cnChildNodes
     cnForms
@@ -203,14 +204,17 @@ type
     cnGetElementsByTagName
     cnGetElementsByTagNameNS
     cnGetElementsByClassName
-    cnGetElementsById
+    cnWindowProps
+    cnDocumentProps
     cnSelectedOptions
     cnTBodies
-    cnRows
+    cnSectionRows
+    cnTableRows
     cnCells
     cnOptions
     cnAll
-    cnElements
+    cnFormControls
+    cnRadioNodeList
 
   CollectionLike = JSRef[CollectionLikeObj]
 
@@ -225,16 +229,9 @@ type
 
   Collection* = JSRef[CollectionObj]
 
-  CollectionMode* = enum
-    cmSubtree # subtree is visible
-    cmChildren # only children are visible
-    cmTree # tree root node belongs to is visible
-
   # hidden ancestor for NodeList & Collection (for code sharing)
   CollectionObj = object of CollectionLikeObj
-    mode*: CollectionMode
     invalid*: bool
-    match*: CollectionMatchFun
     snapshot*: seq[Node]
     atoms*: DOMTokenArray
 
@@ -382,6 +379,7 @@ type
     defaultSheetTitle: Str
     sheetTitle*: Str
     parser*: RootRef
+    # note: the spec allows GC'ing unused live collections like this
     liveCollections: seq[ptr CollectionLikeObj]
     liveCollectionsLoad: int
     customElements*: CustomElementRegistry
@@ -636,12 +634,9 @@ proc newElement(document: Document; ctx: JSContext;
   localName, namespaceURI, tagName: sink CAtom): Element
 proc newHTMLElement*(document: Document; ctx: JSContext; tagType: TagType):
   HTMLElement
-proc newHTMLCollection(root: Node; match: CollectionMatchFun;
-  mode: CollectionMode; name: CollectionName): HTMLCollection
-proc newEmptyNodeList(): NodeList
-proc newNodeList(nodes: openArray[Node]): NodeList
-proc newNodeList(root: Node; match: CollectionMatchFun; mode: CollectionMode;
-  name: CollectionName): NodeList
+proc newHTMLCollection(root: Node; name: CollectionName): HTMLCollection
+proc newNodeList(nodes: varargs[Node]): NodeList
+proc newNodeList(root: Node; name: CollectionName): NodeList
 proc newCSSStyleDeclaration(element: Element; value: Str; computed = false;
   readonly = false): CSSStyleDeclaration
 
@@ -684,7 +679,6 @@ proc applyStyleDependencies*(root: RootNode; element: Element;
 proc baseURL*(document: Document): URL
 proc findFirst*(document: Document; tagType: TagType): HTMLElement
 proc focus*(document: Document): Element
-proc invalidateCollections*(document: Document)
 proc invalidateCollectionsRemove(document: Document; node: Node)
 proc parseURL0*(document: Document; s: Str): URL
 
@@ -702,15 +696,14 @@ proc setAttr(element: Element; ctx: JSContext; name: CAtom;
 proc setAttr*(element: Element; ctx: JSContext; name: StaticAtom;
   value: sink DOMString)
 proc attr*(element: Element; name: StaticAtom): Str
-proc attrb*(element: Element; name: CAtom): bool
 proc attrb*(element: Element; name: StaticAtom): bool
 proc delAttr(element: Element; ctx: JSContext; u: uint32)
 proc delAttr(element: Element; ctx: JSContext; name: CAtom)
 proc elIndex*(this: Element): uint32
 proc ensureStyle*(element: Element)
-proc findAttr(element: Element; name: CAtom): uint32
 proc findAttr*(element: Element; name: StaticAtom): uint32
 proc findAttrNS(element: Element; namespace, localName: CAtom): uint32
+proc findAttrQName(element: Element; qualifiedName: CAtom): uint32
 proc getCachedAttributes(element: Element): NamedNodeMap
 proc getBoundingClientRect(element: Element): DOMRect
 proc getCharset(element: Element): Charset
@@ -817,8 +810,9 @@ proc movingStepsForm(element: Element) {.importc: "cha_$1".}
 proc cloningStepsForm(old, clone: Element) {.importc: "cha_$1".}
 proc reflectAttributeForm(element: Element; name: StaticAtom; value: StrNil)
   {.importc: "cha_$1".}
-proc getElementForm(element: Element): HTMLElement {.importc: "cha_$1".}
-proc getFormMethodAttr(element: Element; name: StaticAtom): Str {.
+proc getElementForm(element: HTMLElement): HTMLElement {.importc: "cha_$1".}
+proc populateCollectionForm(this: Collection) {.importc: "cha_$1".}
+proc getFormMethodAttr(element: HTMLElement; name: StaticAtom): Str {.
   importc: "cha_$1".}
 proc newHTMLElementForm(tagType: TagType): HTMLElement {.importc: "cha_$1".}
 proc insertionStepsSVG(element: Element) {.importc: "cha_$1".}
@@ -1029,52 +1023,6 @@ proc hash(node: Node): Hash =
 iterator liveCollections(document: Document; node: Node): lent CollectionLike =
   for it in document.liveCollections.tabGetAll(node):
     yield CollectionLike(it)
-
-proc isHTMLElementOf(this: Collection; node: Node): bool =
-  let element = node as HTMLElement
-  element != nil and element.localName in this.atoms
-
-proc isRowOf(this: Collection; node: Node): bool =
-  if node.parentNode.asNode == this.root or
-      node.parentNode.parentNode.asNode == this.root:
-    return node of HTMLTableRowElement
-  false
-
-proc isElement(this: Collection; node: Node): bool =
-  node of Element
-
-proc isElementOf(this: Collection; node: Node): bool =
-  let node = node as Element
-  if node != nil:
-    let atom = this.atoms[0]
-    if node.namespaceURI == satNamespaceHTML:
-      return node.localName == atom or node.tagName.equalsIgnoreCase(atom)
-    return node.tagName == atom
-  return false
-
-proc isElementOfNS(this: Collection; node: Node): bool =
-  let node = node as Element
-  if node != nil:
-    let namespace = this.atoms[0]
-    let localName = this.atoms[1]
-    return (namespace.toStr() == "*" or namespace == node.namespaceURI) and
-      (localName.toStr() == "*" or localName == node.localName)
-  return false
-
-proc isElementWithClass(this: Collection; node: Node): bool =
-  let element = node as Element
-  if element == nil:
-    return false
-  let L = this.atoms.len
-  for i in 1 ..< L:
-    if not element.hasClass(this.atoms[i]):
-      return false
-  L > 1
-
-proc isLink(this: Collection; node: Node): bool =
-  let element = node as HTMLElement
-  element != nil and element.tagType in {ttA, ttArea} and
-    element.asElement.attrb(satHref)
 
 proc getAPIBaseURL(ctx: JSContext): URL {.exportc: "cha_$1".} =
   let window = ctx.getWindow()
@@ -2344,15 +2292,12 @@ proc getLiveCollection*(node: Node; name: CollectionName): CollectionLike =
       return collection
   CollectionLike(nil)
 
-proc getHTMLCollection*(node: ParentNode; match: CollectionMatchFun;
-    mode: CollectionMode; name: CollectionName): HTMLCollection =
+proc getHTMLCollection*(node: ParentNode; name: CollectionName):
+    HTMLCollection =
   let collection = node.asNode.getLiveCollection(name)
   if collection != nil:
     return collection as HTMLCollection
-  newHTMLCollection(node.asNode, match, mode, name)
-
-proc childrenImpl(node: ParentNode): HTMLCollection =
-  node.getHTMLCollection(isElement, cmChildren, cnChildren)
+  newHTMLCollection(node.asNode, name)
 
 proc isDefaultPassive(target: EventTarget): bool {.exportc: "cha_$1".} =
   let node = target as Node
@@ -2515,7 +2460,7 @@ jsClassDef(Node):
   proc childNodes(node: Node): NodeList {.jsnfget.} =
     var list = node.getLiveCollection(cnChildNodes) as NodeList
     if list == nil:
-      list = newNodeList(node, match = nil, cmChildren, cnChildNodes)
+      list = newNodeList(node, cnChildNodes)
     move(list)
 
   proc isEqualNode(node, other: Node): bool {.jsfunc.} =
@@ -2817,60 +2762,48 @@ proc childTextContent*(node: ParentNode): Str =
       buf &= child.data.asStr
   buf
 
-proc getParamCollection(root: ParentNode; name: CollectionName; param: CAtom;
-    param2 = CAtomNull): Collection =
+proc getParamCollection(root: ParentNode; name: CollectionName;
+    params: varargs[CAtom]): Collection =
   let document = root.asNode.document
   for collection in document.liveCollections(root.asNode):
     if collection.name == name:
       let collection = collection as Collection
-      if collection.atoms[0] == param and
-          (param2 == CAtomNull or collection.atoms[1] == param2):
+      var matches = true
+      for i, atom in params.mypairs:
+        if atom != collection.atoms[uint32(i)]:
+          matches = false
+          break
+      if matches:
         return collection
   Collection(nil)
 
-proc getElementsByTagNameImpl(root: ParentNode; tagName: CAtom):
-    HTMLCollection =
-  let collection = root.getParamCollection(cnGetElementsByTagName, tagName)
+proc getHTMLParamCollection(root: ParentNode; name: CollectionName;
+    params: varargs[CAtom]): HTMLCollection =
+  let collection = root.getParamCollection(name, params)
   if collection != nil:
     return collection as HTMLCollection
-  let match = if tagName.toStr() == "*": isElement else: isElementOf
-  let this = newHTMLCollection(root.asNode, match, cmSubtree,
-    cnGetElementsByTagName)
+  let this = newHTMLCollection(root.asNode, name)
   if this != nil:
-    this.atoms = newDOMTokenArray(tagName)
+    var atoms = @params
+    if name == cnGetElementsByClassName:
+      for class in params[0].toStr().split(AsciiWhitespace):
+        if class.len > 0:
+          atoms.add(class.toAtom())
+    this.atoms = newDOMTokenArray(atoms)
   this
+
+proc getElementsByTagNameImpl(root: ParentNode; tagName: CAtom):
+    HTMLCollection =
+  root.getHTMLParamCollection(cnGetElementsByTagName, tagName)
 
 proc getElementsByTagNameNSImpl(root: ParentNode;
     namespaceURI, localName: CAtom): HTMLCollection =
-  let collection = root.getParamCollection(cnGetElementsByTagName,
-    namespaceURI, localName)
-  if collection != nil:
-    return collection as HTMLCollection
-  let match = if namespaceURI.toStr() == "*" and localName.toStr() == "*":
-    isElement
-  else:
-    isElementOfNS
-  let this = newHTMLCollection(root.asNode, match, cmSubtree,
-    cnGetElementsByTagNameNS)
-  if this != nil:
-    this.atoms = newDOMTokenArray(namespaceURI, localName)
-  this
+  root.getHTMLParamCollection(cnGetElementsByTagNameNS, namespaceURI,
+    localName)
 
-proc getElementsByClassNameImpl(root: ParentNode; classNames: DOMString):
+proc getElementsByClassNameImpl(root: ParentNode; classNames: CAtom):
     HTMLCollection =
-  let param = classNames.toAtom()
-  let collection = root.getParamCollection(cnGetElementsByClassName, param)
-  if collection != nil:
-    return collection as HTMLCollection
-  let this = newHTMLCollection(root.asNode, isElementWithClass, cmSubtree,
-    cnGetElementsByClassName)
-  if this != nil:
-    var atoms = @[param]
-    for class in classNames.asStr.split(AsciiWhitespace):
-      if class.len > 0:
-        atoms.add(class.toAtom())
-    this.atoms = newDOMTokenArray(atoms)
-  this
+  root.getHTMLParamCollection(cnGetElementsByClassName, classNames)
 
 proc insertNodeInternal(parent: ParentNode; node, before: Node;
     parentAsElement: Element) =
@@ -2911,7 +2844,6 @@ proc insert1(parent: ParentNode; ctx: JSContext; node, before: Node;
   let rootNode = parent.asNode.rootNode
   let parentAsElement = parent as Element
   parent.insertNodeInternal(node, before, parentAsElement)
-  parentDocument.invalidateCollections()
   if parentAsElement != nil:
     let shadow = parentAsElement.shadowRoot
     if shadow != nil and shadow.slotAssignment == samNamed and
@@ -3069,29 +3001,17 @@ proc querySelector(node: ParentNode; ctx: JSContext; all: bool; q: DOMString):
   let selectors = ctx.parseSelectors(q)
   if selectors.len == 0:
     return JS_EXCEPTION
-  let nodes = if all: newEmptyNodeList() else: NodeList(nil)
+  let nodes = if all: newNodeList() else: NodeList(nil)
   if not all or nodes != nil:
     let scope = node as Element
     for element in node.elementDescendants:
       if element.matchesList(scope, selectors):
-        if nodes == nil:
+        if not all:
           return ctx.toJS(element)
         nodes.snapshot.add(element.asNode)
   if all:
     return ctx.toJSNew(nodes)
   return JS_NULL
-
-proc getChildrenOf(node: ParentNode; name: CollectionName;
-    mode: CollectionMode; tags: varargs[TagType]): HTMLCollection =
-  var collection = node.asNode.getLiveCollection(name) as HTMLCollection
-  if collection == nil:
-    collection = newHTMLCollection(node.asNode, isHTMLElementOf, mode, name)
-    if collection != nil:
-      var atoms: seq[CAtom] = @[]
-      for tag in tags:
-        atoms.add(tag.view())
-      collection.atoms = newDOMTokenArray(atoms)
-  collection
 
 jsClassPublicDef(ParentNode): # fake class
   jsextends NodeDef
@@ -3266,25 +3186,95 @@ template asCollection*[T: CollectionObj](x: JSRef[T]): Collection =
 template asCollectionLike*[T: CollectionLikeObj](x: JSRef[T]): CollectionLike =
   CollectionLike(x)
 
+proc classesMatch(this: Collection; element: Element): bool =
+  let L = this.atoms.len
+  for u in 1 ..< L:
+    if not element.hasClass(this.atoms[u]):
+      return false
+  L > 1
+
 proc populateCollection(this: Collection) =
   let root = this.root as ParentNode
   if root != nil:
-    let match = this.match
-    case this.mode
-    of cmChildren:
+    let name = this.name
+    case name
+    of cnStatic, cnNodeIterator, cnTreeWalker:
+      discard
+    of cnChildNodes:
       for child in root.childList:
-        if match == nil or match(this, child):
+        this.snapshot.add(child)
+    of cnChildren:
+      for child in root.childList:
+        if child of Element:
           this.snapshot.add(child)
-    of cmSubtree:
+    of cnTBodies, cnSectionRows, cnCells:
+      let tagType = if name == cnTBodies:
+        ttTbody
+      elif name == cnSectionRows:
+        ttTr
+      else: # cnCells
+        ttTd
+      for child in root.childList:
+        if (let child = child as HTMLElement; child != nil):
+          if child.tagType == tagType or
+              name == cnCells and child.tagType == ttTh:
+            this.snapshot.add(child.asNode)
+    of cnTableRows:
+      for tag in [ttThead, ttTbody, ttTfoot]:
+        for child in root.childList:
+          if (let element = child as HTMLElement; element != nil):
+            if element.tagType == tag:
+              for child in element.asParentNode.childList:
+                if (let child = child as HTMLElement; child != nil):
+                  if child.tagType == ttTr:
+                    this.snapshot.add(child.asNode)
+            elif tag == ttTbody and element.tagType == ttTr:
+              this.snapshot.add(element.asNode)
+    of cnForms, cnImages, cnLinks:
       for desc in root.descendants:
-        if match == nil or match(this, desc):
-          this.snapshot.add(desc)
-    of cmTree:
-      let root = root.asNode.rootNode as ParentNode
+        if (let element = desc as HTMLElement; element != nil):
+          let tagType = element.tagType
+          let matches = case name
+          of cnForms: tagType == ttForm
+          of cnImages: tagType == ttImg
+          of cnLinks:
+            tagType in {ttA, ttArea} and element.asElement.attrb(satHref)
+          else:
+            false
+          if matches:
+            this.snapshot.add(element.asNode)
+    of cnAll, cnGetElementsByClassName, cnGetElementsByName,
+        cnGetElementsByTagName, cnGetElementsByTagNameNS:
+      for element in root.elementDescendants:
+        let matches = case name
+        of cnAll:
+          true
+        of cnGetElementsByName:
+          element.name == this.atoms[0]
+        of cnGetElementsByTagName:
+          this.atoms[0].toStr() == "*" or
+            element.tagName.equalsIgnoreCase(this.atoms[0])
+        of cnGetElementsByTagNameNS:
+          let namespace = this.atoms[0]
+          let localName = this.atoms[1]
+          (namespace.toStr() == "*" or namespace == element.namespaceURI) and
+            (localName.toStr() == "*" or localName == element.localName)
+        of cnGetElementsByClassName:
+          this.classesMatch(element)
+        else:
+          false
+        if matches:
+          this.snapshot.add(element.asNode)
+    of cnWindowProps, cnDocumentProps:
+      let root = root as RootNode
       if root != nil:
-        for desc in root.descendants:
-          if match == nil or match(this, desc):
-            this.snapshot.add(desc)
+        let atom = this.atoms[0]
+        for it in root.elementIdMap.tabGetAll(atom):
+          if it.t == eimtId and name != cnDocumentProps or
+              it.t == eimtName and it.element[].tagType != ttA:
+            this.snapshot.add(it.element[].asNode)
+    of cnFormControls, cnRadioNodeList, cnOptions, cnSelectedOptions:
+      this.populateCollectionForm()
 
 proc refreshCollection(this: Collection) =
   if this.invalid:
@@ -3305,38 +3295,18 @@ proc attach*(collection: CollectionLike) =
   let document = collection.root.document
   document.addLiveCollection(collection)
 
-proc newEmptyNodeList(): NodeList =
-  jsNew NodeListObj()
+proc newNodeList(nodes: varargs[Node]): NodeList =
+  jsNew NodeListObj(snapshot: @nodes)
 
-proc newNodeList(nodes: openArray[Node]): NodeList =
-  let list = newEmptyNodeList()
-  if list != nil:
-    list.snapshot = @nodes
-  list
-
-proc newHTMLCollection(root: Node; match: CollectionMatchFun;
-    mode: CollectionMode; name: CollectionName): HTMLCollection =
-  let this = jsNew HTMLCollectionObj(
-    mode: mode,
-    match: match,
-    root: root,
-    invalid: true,
-    name: name
-  )
+proc newHTMLCollection(root: Node; name: CollectionName): HTMLCollection =
+  let this = jsNew HTMLCollectionObj(root: root, invalid: true, name: name)
   if this != nil:
     this.asCollectionLike.attach()
   this
 
-proc newNodeList(root: Node; match: CollectionMatchFun; mode: CollectionMode;
-    name: CollectionName): NodeList =
+proc newNodeList(root: Node; name: CollectionName): NodeList =
   # returns a live node list
-  let this = jsNew NodeListObj(
-    mode: mode,
-    match: match,
-    root: root,
-    invalid: true,
-    name: name
-  )
+  let this = jsNew NodeListObj(root: root, invalid: true, name: name)
   if this != nil:
     this.asCollectionLike.attach()
   this
@@ -3474,7 +3444,7 @@ jsClassDef(DocumentFragment):
     this.asParentNode.moveBeforeImpl(ctx, node, child)
 
   proc children(this: DocumentFragment): HTMLCollection {.jsnfget.} =
-    this.asParentNode.childrenImpl
+    this.asParentNode.getHTMLCollection(cnChildren)
 
   proc getElementById(ctx: JSContext; this: DocumentFragment;
       val: JSValueConst): JSValue {.jsfunc.} =
@@ -3633,41 +3603,24 @@ proc scriptingEnabled*(document: Document): bool =
     return false
   return document.window.settings.scripting != smFalse
 
-proc getElementsById*(document: Document; id: CAtom; nameOnly: bool):
+proc getElementsById*(document: Document; id: CAtom; name: CollectionName):
     JSRootRef =
   # for WindowProperties & Document properties
+  var first = Element(nil)
   if id != satUempty and document.elementIdMap.len > 0:
-    let mask = document.elementIdMap.len - 1
-    let hcache = id.hash()
-    for i, it in document.elementIdMap.tabPairs(hcache):
-      if tabIsEmpty(it):
-        break
+    for it in document.elementIdMap.tabGetAll(id):
       let element {.cursor.} = it.element[]
-      if nameOnly and it.t == eimtId and
+      if name == cnDocumentProps and it.t == eimtId and
           (element.tagType != ttImg or element.name == satUempty or
             element.name == CAtomNull):
         continue
-      if tabKeyEq(it, id) and (it.t == eimtId or element.tagType != ttA):
-        let next {.cursor.} = document.elementIdMap[(i + 1) and mask]
-        if not tabIsEmpty(next) and tabKeyEq(next, id):
-          # sad, but what can you do
-          let collection = newHTMLCollection(
-            document.asNode,
-            match = proc(this: Collection; node: Node): bool {.nimcall.} =
-              let element = node as Element
-              if element != nil:
-                return element.id == this.atoms[0] or
-                  element.tagType in NamePropElements and
-                  element.name == this.atoms[0]
-              false,
-            cmSubtree,
-            cnGetElementsById
-          )
-          if collection != nil:
-            collection.atoms = newDOMTokenArray(id)
-          return collection.asRootRef
-        return it.element[].asRootRef
-  JSRootRef(nil)
+      if first != nil:
+        let collection = newHTMLCollection(document.asNode, name)
+        if collection != nil:
+          collection.atoms = newDOMTokenArray(id)
+        return collection.asRootRef
+      first = element
+  first.asRootRef
 
 proc baseURL*(document: Document): URL =
   if document.internalBaseURL == nil:
@@ -3691,19 +3644,30 @@ proc parseURL0Document(document: EventTarget; s: Str): URL {.
     exportc: "cha_$1".} =
   (document as Document).parseURL0(s)
 
-proc invalidateCollections*(document: Document) =
+proc invalidateCollections(document: Document) =
   for collection in document.liveCollections:
-    if collection != nil and cast[CollectionLike](collection) of Collection:
+    if collection != nil and collection.name > cnTreeWalker:
       cast[Collection](collection).invalid = true
-      cast[Collection](collection).snapshot = @[]
+
+proc invalidateCollections*(document: Document; name: CollectionName;
+    name2 = cnStatic) =
+  chaDebugAssert name > cnTreeWalker and
+    (name2 == cnStatic or name2 > cnTreeWalker)
+  for collection in document.liveCollections:
+    if collection != nil and
+        (collection.name == name or collection.name == name2):
+      cast[Collection](collection).invalid = true
 
 proc invalidateCollectionsRemove(document: Document; node: Node) =
   # node will be removed
   for collection in document.liveCollections:
-    if cast[CollectionLike](collection) of NodeIterator:
-      cast[NodeIterator](collection).adjustForRemoval(node)
-    elif cast[CollectionLike](collection) of Collection:
-      cast[Collection](collection).invalid = true
+    if collection != nil:
+      if collection.name == cnNodeIterator:
+        chaDebugAssert cast[CollectionLike](collection) of NodeIterator
+        cast[NodeIterator](collection).adjustForRemoval(node)
+      elif collection.name > cnTreeWalker:
+        chaDebugAssert cast[CollectionLike](collection) of Collection
+        cast[Collection](collection).invalid = true
 
 proc isValidCustomElementName(atom: CAtom): bool =
   const Disallowed = [
@@ -3780,7 +3744,7 @@ proc getReflectElement(ctx: JSContext; this: JSValueConst; magic: cint):
     return nil
   return cast[ptr HTMLElementObj](p)
 
-proc getEventTarget(element: Element; name: StaticAtom): EventTarget =
+proc getEventTarget(element: HTMLElement; name: StaticAtom): EventTarget =
   if element.tagType in {ttBody, ttFrameset} and name in WindowEvents:
     let window = element.asNode.document.window
     if window == nil:
@@ -3858,14 +3822,8 @@ proc findAnchor*(document: Document; id: Str): Element =
   if id.len > 0:
     let id = id.toAtom()
     for it in document.elementIdMap.tabGetAll(id):
-      let element {.cursor.} = it.element[]
-      case it.t
-      of eimtId:
-        if element.id == id:
-          return element
-      of eimtName:
-        if element.tagType == ttA and element.name == id:
-          return element
+      if it.t == eimtId or it.t == eimtName and it.element[].tagType == ttA:
+        return it.element[]
   return Element(nil)
 
 proc findMetaRefresh*(document: Document): HTMLElement =
@@ -3980,14 +3938,11 @@ jsClassPublicDef(Document):
       return str("BackCompat")
     return str("CSS1Compat")
 
-  proc forms(document: Document): HTMLCollection {.jsnfget.} =
-    document.asParentNode.getChildrenOf(cnForms, cmSubtree, ttForm)
-
-  proc links(document: Document): HTMLCollection {.jsnfget.} =
-    document.asParentNode.getHTMLCollection(isLink, cmSubtree, cnLinks)
-
-  proc images(document: Document): HTMLCollection {.jsnfget.} =
-    document.asParentNode.getChildrenOf(cnImages, cmSubtree, ttImg)
+  proc getHTMLCollection(ctx: JSContext; document: Document;
+      name: CollectionName): JSValue {.jsmfget("links", cnLinks),
+      jsmfget("images", cnImages), jsmfget("forms", cnForms),
+      jsmfget("children", cnChildren).} =
+    ctx.toJSNew(document.asParentNode.getHTMLCollection(name))
 
   proc getURL(document: Document): Str {.jsfget: "URL",
       jsfget: "documentURI".} =
@@ -4159,18 +4114,10 @@ jsClassPublicDef(Document):
   proc getElementsByName(document: Document; name: CAtom): NodeList
       {.jsnfunc.} =
     let collection = document.asParentNode.getParamCollection(
-      cnGetElementsByName, name
-    )
+      cnGetElementsByName, name)
     if collection != nil:
       return collection as NodeList
-    let this = newNodeList(
-      document.asNode,
-      proc(this: Collection; node: Node): bool {.nimcall.} =
-        let element = node as Element
-        element != nil and element.name == this.atoms[0],
-      cmSubtree,
-      cnGetElementsByName
-    )
+    let this = newNodeList(document.asNode, cnGetElementsByName)
     if this != nil:
       this.atoms = newDOMTokenArray(name)
     this
@@ -4184,12 +4131,9 @@ jsClassPublicDef(Document):
     document.asParentNode.getElementsByTagNameNSImpl(CAtom(namespaceURI),
       localName)
 
-  proc getElementsByClassName(document: Document; classNames: DOMString):
+  proc getElementsByClassName(document: Document; classNames: CAtom):
       HTMLCollection {.jsnfunc.} =
     document.asParentNode.getElementsByClassNameImpl(classNames)
-
-  proc children(this: Document): HTMLCollection {.jsnfget.} =
-    this.asParentNode.childrenImpl
 
   proc querySelector(ctx: JSContext; this: Document; all: bool; q: DOMString):
       JSValue {.jsmfunc("querySelector", false),
@@ -4319,7 +4263,7 @@ jsClassPublicDef(Document):
     var id: CAtomRaw
     ?ctx.fromJSView(atom, id)
     if id != CAtomNull:
-      let element = document.getElementsById(id.view(), nameOnly = true)
+      let element = document.getElementsById(id.view(), cnDocumentProps)
       if element != nil:
         return ctx.toJS(element)
     return JS_UNINITIALIZED
@@ -4329,9 +4273,9 @@ jsClassPublicDef(Document):
       HTMLAllCollection
     if collection == nil:
       collection = jsNew HTMLAllCollectionObj(
-        match: isElement,
         root: document.asNode,
-        invalid: true
+        invalid: true,
+        name: cnAll
       )
       let val = ctx.toJSNew(collection)
       if JS_IsException(val.vc):
@@ -4372,7 +4316,8 @@ jsClassPublicDef(Document):
       iterNode: root,
       whatToShow: whatToShow,
       before: true,
-      filter: filter
+      filter: filter,
+      name: cnNodeIterator
     )
     if this != nil:
       this.asCollectionLike.attach()
@@ -4385,7 +4330,8 @@ jsClassPublicDef(Document):
       root: root,
       currentNode: root,
       whatToShow: whatToShow,
-      filter: filter
+      filter: filter,
+      name: cnTreeWalker
     ), TreeWalkerDef.id)
 
 # XMLDocument
@@ -4680,7 +4626,8 @@ jsClassRawForward(TreeWalkerDef, "TreeWalker"):
 
 # DOMTokenList
 proc update(this: DOMTokenList; ctx: JSContext; value: sink Str) =
-  this.element.setAttr(ctx, this.name, value.asDOMString)
+  if value != "" or this.element.findAttr(this.name) != uint32.high:
+    this.element.setAttr(ctx, this.name, value.asDOMString)
 
 proc validateDOMTokens(ctx: JSContext; toks: varargs[CAtom]): Opt[void] =
   for tok in toks:
@@ -4797,6 +4744,13 @@ jsClassDef(DOMTokenList):
       return JS_ThrowTypeError(ctx,
         "no supported tokens defined for attribute")
 
+  proc names(ctx: JSContext; this: DOMTokenList): JSPropertyEnumList
+      {.jspropnames.} =
+    var list = newJSPropertyEnumList(ctx, uint32(this.toks.len))
+    for u in 0 ..< this.toks.len:
+      list.add(u)
+    list
+
   proc getter(ctx: JSContext; this: DOMTokenList; atom: JSAtom): JSValue
       {.jsgetownprop.} =
     var u: uint32
@@ -4814,7 +4768,7 @@ jsClassDef(DOMStringMap):
   proc delete(ctx: JSContext; map: DOMStringMap; name: DOMString): bool {.
       jsfunc.} =
     let name = name.toDataStr()
-    let u = map.target.asElement.findAttr(name)
+    let u = map.target.asElement.findAttrQName(name)
     if u != uint32.high:
       map.target.asElement.delAttr(ctx, u)
     return u != uint32.high
@@ -4822,7 +4776,7 @@ jsClassDef(DOMStringMap):
   proc getter(ctx: JSContext; map: DOMStringMap; name: DOMString): JSValue
       {.jsgetownprop.} =
     let name = name.toDataStr()
-    let u = map.target.asElement.findAttr(name)
+    let u = map.target.asElement.findAttrQName(name)
     if u != uint32.high:
       return ctx.toJS(map.target.attrs[u].value)
     return JS_UNINITIALIZED
@@ -5056,7 +5010,7 @@ jsClassDef(NamedNodeMap):
 
   proc getNamedItem(map: NamedNodeMap; qualifiedName: CAtom): Attr {.
       jsnfunc.} =
-    let u = map.element.findAttr(qualifiedName)
+    let u = map.element.findAttrQName(qualifiedName)
     if u != uint32.high:
       return map.getAttr(u)
     return Attr(nil)
@@ -5153,11 +5107,17 @@ proc normalizeAttrQName(element: Element; qualifiedName: CAtom):
     return qualifiedName.toLowerAscii()
   return qualifiedName
 
-proc findAttr(element: Element; name: CAtom): uint32 =
-  let qualifiedName = element.normalizeAttrQName(name)
-  let n = element.attrs.lowerBound(qualifiedName)
-  if n < element.attrs.len and element.attrs[n].name == qualifiedName:
-    return n
+proc findAttr(element: Element; localName: CAtom): uint32 =
+  # Return the HTML attribute's index or uint32.high.
+  var u = element.attrs.lowerBound(localName)
+  while u < element.attrs.len:
+    # skip attributes with same name but non-null namespace
+    let attr {.cursor.} = element.attrs[u]
+    if attr.name != localName:
+      break
+    if attr.namespace == CAtomNull:
+      return u
+    inc u
   return uint32.high
 
 proc findAttr*(element: Element; name: StaticAtom): uint32 =
@@ -5167,17 +5127,31 @@ proc getAttr*(element: Element; u: uint32): lent Str =
   element.attrs[u].value
 
 proc findAttrNS(element: Element; namespace, localName: CAtom): uint32 =
+  # Return the namespaced attribute's index or uint32.high.
   if namespace == CAtomNull:
-    for u, attr in element.attrs:
-      if attr.namespace == CAtomNull and attr.name == localName:
-        return u
-  else:
-    # Potentially slow path, since we don't store namespace prefixes
-    # separately.  Still preferable to wasting memory on XML brain damage.
-    for u, attr in element.attrs:
-      if attr.namespace == namespace and attr.name.matchesLocalName(localName):
-        return u
+    # HTML fast path (the local name is the same as the qualified name)
+    return element.findAttr(localName)
+  # Slow path, since we don't store namespace prefixes separately.
+  # Still preferable to wasting memory on XML brain damage.
+  for u, attr in element.attrs:
+    if attr.namespace == namespace and attr.name.matchesLocalName(localName):
+      return u
   return uint32.high
+
+proc findAttrQName(element: Element; qualifiedName: CAtom): uint32 =
+  # Return the first attribute's index whose the name `qualifiedName'
+  # or uint32.high.
+  # Use this if the spec instructs you to look up an attribute "by name".
+  #
+  # In general, this implies legacy nonsense that breaks down in
+  # the presence of namespaces.  In particular, it must be avoided
+  # when dealing with HTML attributes; for those, use `findAttr(name)'
+  # instead.
+  let name = element.normalizeAttrQName(qualifiedName)
+  let u = element.attrs.lowerBound(name)
+  if u < element.attrs.len and element.attrs[u].name == name:
+    return u
+  uint32.high
 
 proc getAccessor(element: Element; magic: StaticAtom): ElementAccessor =
   var it = element.accessorsHead
@@ -5196,11 +5170,19 @@ proc addAccessor(element: Element; accessor: ElementAccessor;
 proc getCachedAttributes(element: Element): NamedNodeMap =
   element.getAccessor(satAttributes) as NamedNodeMap
 
-proc attr*(element: Element; s: CAtom): Str =
-  let u = element.findAttr(s)
+proc attrb*(element: Element; name: CAtom): bool =
+  #TODO we should be using findAttr(name) here, but since we
+  # have no CSS namespace support yet, that would make inline MathML & co.
+  # unaccessible from CSS.  So until that's implemented this will have
+  # to do.
+  element.findAttrQName(name) != uint32.high
+
+proc attr*(element: Element; name: CAtom): StrNil =
+  #TODO see above
+  let u = element.findAttrQName(name)
   if u != uint32.high:
-    return element.attrs[u].value
-  str("")
+    return element.attrs[u].value.toStrNil()
+  str(nil)
 
 proc attrl*(element: Element; s: StaticAtom): Opt[int32] =
   return parseInt32(element.attr(s).toOpenArray())
@@ -5229,7 +5211,7 @@ proc attrdgz(element: Element; name: StaticAtom): Opt[float64] =
   ok(d)
 
 proc attrb*(element: Element; name: StaticAtom): bool =
-  return element.attrb(name.view())
+  element.findAttr(name.view()) != uint32.high
 
 proc nextDisplayedElement(element: Element): Element =
   var node = element.asNode.nextDescendant(Node(nil))
@@ -5381,9 +5363,10 @@ proc reflectScriptAttr(element: Element; name: StaticAtom; value: Str):
   let document = element.asNode.document
   for (n, t) in ScriptEventMap:
     if n == name:
-      let target = element.getEventTarget(t)
-      if target != nil:
-        document.reflectEvent(target, n, t, value)
+      if (let element = element as HTMLElement; element != nil):
+        let target = element.getEventTarget(t)
+        if target != nil:
+          document.reflectEvent(target, n, t, value)
       return true
   false
 
@@ -5535,6 +5518,7 @@ proc reflectAttr(element: Element; ctx: JSContext; name: CAtom;
     element.id = value.asStr.toAtom()
     if element.id != satUempty and root != nil:
       root.addElementId(eimtId, element)
+    element.asNode.document.invalidateCollections()
   of satName:
     let root = element.asNode.rootNode as RootNode
     let nameProp = element.tagType in NamePropElements
@@ -5551,8 +5535,10 @@ proc reflectAttr(element: Element; ctx: JSContext; name: CAtom;
       if oldName != name and (oldName != satUempty or name != CAtomNull) and
           (oldName != CAtomNull or name != satUempty):
         element.asNode.rootNode.assignSlottableDescendants()
+    element.asNode.document.invalidateCollections()
   of satClass:
     element.reflectTokens(element.classList, satClass, value.asStr)
+    element.asNode.document.invalidateCollections(cnGetElementsByClassName)
   of satSlot:
     let slot = value.asStr.toAtom()
     if element.slot != slot:
@@ -5580,7 +5566,6 @@ proc reflectAttr(element: Element; ctx: JSContext; name: CAtom;
     discard
   else:
     element.reflectLocalAttr(ctx, name, value, oldValue)
-  element.asNode.document.invalidateCollections()
   let parent = element.asNode.parentElement
   if parent != nil:
     parent.invalidate();
@@ -5759,7 +5744,8 @@ proc movingSteps(element: Element; isSubtreeRoot: bool;
 
 proc delAttr(element: Element; ctx: JSContext; u: uint32) =
   var name = element.attrs[u].name
-  if element.attrs[u].namespace != CAtomNull:
+  let hasNamespace = element.attrs[u].namespace != CAtomNull
+  if hasNamespace:
     let i = name.find(':')
     if i >= 0:
       name = name.substr(i)
@@ -5787,35 +5773,83 @@ proc delAttr(element: Element; ctx: JSContext; u: uint32) =
       attr.dataIdx = 0
       map.attrlist.del(j) # ordering does not matter
   element.attrs.delete(u) # ordering matters
-  element.reflectAttr(ctx, name, str(nil), oldValue.toStrNil())
+  if not hasNamespace:
+    element.reflectAttr(ctx, name, str(nil), oldValue.toStrNil())
 
 proc delAttr(element: Element; ctx: JSContext; name: CAtom) =
   let u = element.findAttr(name)
   if u != uint32.high:
     element.delAttr(ctx, u)
 
-proc setAttr(element: Element; ctx: JSContext; name: CAtom;
+proc setAttrImpl(element: Element; ctx: JSContext; namespace, name: CAtom;
     value: sink DOMString) =
-  var u = element.attrs.upperBound(name)
-  if u > 0 and element.attrs[u - 1].name == name:
-    dec u
-    let oldValue = move(element.attrs[u].value)
+  # `name' is the qualified name.  `namespace' is either the namespace, or
+  # satUempty if any namespace is accepted (validateOrExtract normalizes
+  # satUempty to CAtomNull so this is fine).
+  # The idea here is to handle "set an attribute by name" by passing a
+  # satUempty namespace, and handle HTML by passing CAtomNull.
+  # For details, see the AttrData definition in html/catom.nim.
+  var oldValue = str(nil)
+  var u = 0'u32
+  var found = false
+  var hasNamespace = false
+  if namespace == CAtomNull:
+    u = element.attrs.lowerBound(name)
+    while u < element.attrs.len:
+      let attr {.cursor.} = element.attrs[u]
+      if attr.name != name:
+        break
+      if attr.namespace == CAtomNull:
+        found = true
+        break
+      inc u
+  elif namespace == satUempty:
+    u = element.attrs.lowerBound(name)
+    if u < element.attrs.len:
+      let attr {.cursor.} = element.attrs[u]
+      if attr.name == name:
+        hasNamespace = attr.namespace != CAtomNull
+        found = true
+  else: # slow path for XML
+    var localName = name
+    let i = localName.find(':')
+    if i >= 0:
+      localName = localName.substr(i + 1)
+    u = element.findAttrNS(namespace, localName)
+    hasNamespace = true
+    if u != uint32.high:
+      found = true
+    else:
+      u = element.attrs.lowerBound(name)
+      while u < element.attrs.len and element.attrs[u].name == name:
+        inc u
+  if found:
+    oldValue = move(element.attrs[u].value).toStrNil()
     element.asNode.queueMutationRecord(ctx, mrtAttributes, name,
-      CAtomNull, oldValue.toStrNil(), [], [], Node(nil),
-      Node(nil))
+      CAtomNull, oldValue, [], [], Node(nil), Node(nil))
     element.attrs[u].value = value.asStr
-    element.reflectAttr(ctx, element.attrs[u], oldValue.toStrNil)
   else:
     element.asNode.queueMutationRecord(ctx, mrtAttributes, name,
       CAtomNull, str(nil), [], [], Node(nil), Node(nil))
-    element.attrs.insert(AttrData(name: name, value: value.asStr), u)
+    element.attrs.insert(AttrData(
+      namespace: namespace,
+      name: name,
+      value: value.asStr
+    ), u)
+    if namespace == satUempty:
+      element.attrs[u].namespace = CAtomNull
     let map = element.getCachedAttributes()
     if map != nil:
       # adjust invalidated indices
       for k, attr in map.attrlist.mypairs:
         if attr.dataIdx >= u:
           inc attr.dataIdx
-    element.reflectAttr(ctx, element.attrs[u], str(nil))
+  if not hasNamespace:
+    element.reflectAttr(ctx, element.attrs[u], oldValue)
+
+proc setAttr(element: Element; ctx: JSContext; name: CAtom;
+    value: sink DOMString) =
+  element.setAttrImpl(ctx, CAtomNull, name, value)
 
 proc setAttr*(element: Element; ctx: JSContext; name: StaticAtom;
     value: sink DOMString) =
@@ -5826,31 +5860,7 @@ proc setAttrNS(element: Element; ctx: JSContext; namespace: CAtomNullable;
   var namespace = CAtom(namespace)
   var localName = qualifiedName
   ?ctx.validateAndExtract(namespace, localName, nvAttribute)
-  var u = element.findAttrNS(namespace, localName)
-  if u != uint32.high:
-    let old = move(element.attrs[u].value)
-    element.asNode.queueMutationRecord(ctx, mrtAttributes, localName,
-      namespace, old.toStrNil(), [], [], Node(nil), Node(nil))
-    element.attrs[u].value = value.asStr
-    #TODO only if namespace is null
-    element.reflectAttr(ctx, element.attrs[u], old.toStrNil())
-  else:
-    element.asNode.queueMutationRecord(ctx, mrtAttributes, localName,
-      namespace, str(nil), [], [], Node(nil), Node(nil))
-    u = element.attrs.upperBound(qualifiedName)
-    element.attrs.insert(AttrData(
-      namespace: namespace,
-      name: qualifiedName,
-      value: value.asStr
-    ), u)
-    let map = element.getCachedAttributes()
-    if map != nil:
-      # adjust invalidated indices
-      for k, attr in map.attrlist.mypairs:
-        if attr.dataIdx >= u:
-          inc attr.dataIdx
-    #TODO only if namespace is null
-    element.reflectAttr(ctx, element.attrs[u], str(nil))
+  element.setAttrImpl(ctx, namespace, qualifiedName, value)
   ok()
 
 proc sinkAttrs*(element: Element; ctx: JSContext; attrs: sink AttrDataList) =
@@ -5862,7 +5872,7 @@ proc addAttrsIfMissing*(element: Element; ctx: JSContext;
     attrs: AttrDataList) =
   for attr in attrs:
     # not optimal, but used very rarely so it's fine
-    if not element.attrb(attr.name):
+    if element.findAttr(attr.name) == uint32.high:
       element.setAttr(ctx, attr.name, attr.value.asDOMString)
 
 proc hint*(element: Element): bool =
@@ -6012,8 +6022,8 @@ jsClassPublicDef(Element):
         element.addAccessor(map.asElementAccessor, satAttributes)
     map
 
-  proc attrb*(element: Element; name: CAtom): bool {.jsfunc: "hasAttribute".} =
-    element.findAttr(name) != uint32.high
+  proc hasAttribute(element: Element; name: CAtom): bool {.jsfunc.} =
+    element.findAttrQName(name) != uint32.high
 
   proc hasAttributeNS(element: Element; namespace: CAtomNullable;
       localName: CAtom): bool {.jsfunc.} =
@@ -6028,7 +6038,7 @@ jsClassPublicDef(Element):
 
   proc getAttribute(ctx: JSContext; element: Element;
       qualifiedName: CAtom): JSValue {.jsfunc.} =
-    let u = element.findAttr(qualifiedName)
+    let u = element.findAttrQName(qualifiedName)
     if u != uint32.high:
       return ctx.toJS(element.attrs[u].value)
     return JS_NULL
@@ -6063,12 +6073,12 @@ jsClassPublicDef(Element):
     element.asParentNode.getElementsByTagNameNSImpl(CAtom(namespaceURI),
       localName)
 
-  proc getElementsByClassName(element: Element; classNames: DOMString):
+  proc getElementsByClassName(element: Element; classNames: CAtom):
       HTMLCollection {.jsnfunc.} =
     element.asParentNode.getElementsByClassNameImpl(classNames)
 
   proc children(element: Element): HTMLCollection {.jsnfget.} =
-    element.asParentNode.childrenImpl
+    element.asParentNode.getHTMLCollection(cnChildren)
 
   proc previousElementSibling*(element: Element): Element {.jsfget.} =
     return element.asNode.previousElementSiblingImpl
@@ -6243,7 +6253,7 @@ jsClassPublicDef(Element):
       qualifiedName.toAtomLower()
     else:
       qualifiedName.toAtom()
-    element.setAttr(ctx, qualifiedName, value)
+    element.setAttrImpl(ctx, satUempty.view(), qualifiedName, value)
     ok()
 
   proc setAttributeNS(ctx: JSContext; element: Element;
@@ -6253,7 +6263,9 @@ jsClassPublicDef(Element):
 
   proc removeAttribute(ctx: JSContext; element: Element;
       qualifiedName: CAtom) {.jsfunc.} =
-    element.delAttr(ctx, qualifiedName)
+    let u = element.findAttrQName(qualifiedName)
+    if u != uint32.high:
+      element.delAttr(ctx, u)
 
   proc removeAttributeNS(ctx: JSContext; element: Element;
       namespace: CAtomNullable; localName: CAtom) {.jsfunc.} =
@@ -6264,11 +6276,10 @@ jsClassPublicDef(Element):
   proc toggleAttribute(ctx: JSContext; element: Element; qualifiedName: CAtom;
       force = obNone): Opt[bool] {.jsfunc.} =
     ?ctx.validateAttrName(qualifiedName.toStr().toOpenArray())
-    let qualifiedName = element.normalizeAttrQName(qualifiedName)
-    let u = element.findAttr(qualifiedName)
+    let u = element.findAttrQName(qualifiedName)
     if u == uint32.high:
       if force in {obNone, obTrue}:
-        element.setAttr(ctx, qualifiedName, domStr(""))
+        element.setAttrImpl(ctx, satUempty.view(), qualifiedName, domStr(""))
         return ok(true)
       return ok(false)
     if force in {obNone, obFalse}:
@@ -6398,7 +6409,11 @@ jsClassPublicDef(Element):
   #TODO slot should be unscopable
   proc attr*(element: Element; name: StaticAtom): Str {.
       jsmfget("className", satClass), jsmfget("slot", satSlot).} =
-    element.attr(name.view())
+    let u = element.findAttr(name)
+    if u != uint32.high:
+      return element.getAttr(u)
+    #TODO we probably need a separate proc that returns str(nil) too
+    str("")
 
   proc setAttrMagic(ctx: JSContext; element: Element; magic: StaticAtom;
       name: sink DOMString) {.jsmfset("className", satClass),
@@ -6686,7 +6701,6 @@ proc find(this: CSSStyleDeclaration; s: openArray[char]): int =
     return this.find(p)
   return -1
 
-# Consumes toks.
 proc parseDeclValue(decl: var CSSDeclaration; value: CSSOMString): Opt[void] =
   var toks = parseComponentValues(value)
   case decl.t
@@ -7030,14 +7044,13 @@ static:
 
 proc jsReflectGet0(ctx: JSContext; htmlElement: HTMLElement; magic: cint):
     JSValue =
-  let element = htmlElement.asElement
   let entry = ReflectMap[ReflectedAttr(uint16(magic) and 0x1FF)]
   let name = entry.attrname
   case entry.t
-  of rtStr, rtStrNull: return ctx.toJS(element.attr(name))
+  of rtStr, rtStrNull: return ctx.toJS(htmlElement.asElement.attr(name))
   of rtUrl:
-    let s = element.attr(name)
-    let url = element.asNode.document.parseURL0(s)
+    let s = htmlElement.asElement.attr(name)
+    let url = htmlElement.asNode.document.parseURL0(s)
     if url != nil:
       return ctx.toJS(url.toStr())
     return ctx.toJS(s)
@@ -7050,75 +7063,75 @@ proc jsReflectGet0(ctx: JSContext; htmlElement: HTMLElement; magic: cint):
     of caNoCors: return JS_NULL
     else: return ctx.toJS($co)
   of rtMethod:
-    return ctx.toJS(element.getFormMethodAttr(name))
+    return ctx.toJS(htmlElement.getFormMethodAttr(name))
   of rtDir:
-    let value = element.attr(name)
+    let value = htmlElement.asElement.attr(name)
     if value in [str("ltr"), str("rtl"), str("auto")]:
       return ctx.toJS(value)
     return ctx.toJS("")
-  of rtForm: return ctx.toJS(element.getElementForm())
-  of rtBool: return ctx.toJS(element.attrb(name))
+  of rtForm: return ctx.toJS(htmlElement.getElementForm())
+  of rtBool: return ctx.toJS(htmlElement.asElement.attrb(name))
   of rtLong:
     let i = cast[int32](entry.u)
-    return ctx.toJS(element.attrl(name).get(i))
-  of rtUlong: return ctx.toJS(element.attrul(name).get(entry.u))
-  of rtUlongGz: return ctx.toJS(element.attrulgz(name).get(entry.u))
+    return ctx.toJS(htmlElement.asElement.attrl(name).get(i))
+  of rtUlong: return ctx.toJS(htmlElement.asElement.attrul(name).get(entry.u))
+  of rtUlongGz:
+    return ctx.toJS(htmlElement.asElement.attrulgz(name).get(entry.u))
   of rtDoubleGz, rtDoubleGzClamp:
     # we do not have fractional default values, so we actually store them
     # as uint32 and convert here.
     let f = float32(entry.u)
-    return ctx.toJS(element.attrdgz(name).get(f))
+    return ctx.toJS(htmlElement.asElement.attrdgz(name).get(f))
 
 proc jsReflectSet0(ctx: JSContext; htmlElement: HTMLElement; val: JSValueConst;
     magic: cint): JSValue {.cdecl.} =
-  let element = htmlElement.asElement
   let entry = ReflectMap[ReflectedAttr(uint16(magic) and 0x1FF)]
   let name = entry.attrname
   case entry.t
   of rtStr, rtUrl, rtReferrerPolicy, rtMethod, rtDir:
     var x: DOMString
     ?ctx.fromJS(val, x)
-    element.setAttr(ctx, name, x)
+    htmlElement.asElement.setAttr(ctx, name, x)
   of rtStrNull:
     var x: DOMStringEmpty
     ?ctx.fromJS(val, x)
-    element.setAttr(ctx, name, DOMString(x))
+    htmlElement.asElement.setAttr(ctx, name, DOMString(x))
   of rtCrossOrigin:
     if JS_IsNull(val):
-      element.delAttr(ctx, name.view())
+      htmlElement.asElement.delAttr(ctx, name.view())
     else:
       var x: DOMString
       ?ctx.fromJS(val, x)
-      element.setAttr(ctx, name, x)
+      htmlElement.asElement.setAttr(ctx, name, x)
   of rtBool:
     var x: bool
     ?ctx.fromJS(val, x)
     if x:
-      element.setAttr(ctx, name, domStr(""))
+      htmlElement.asElement.setAttr(ctx, name, domStr(""))
     else:
-      element.delAttr(ctx, name.view())
+      htmlElement.asElement.delAttr(ctx, name.view())
   of rtLong:
     var x: int32
     ?ctx.fromJS(val, x)
-    element.setAttr(ctx, name, x.toStr().asDOMString)
+    htmlElement.asElement.setAttr(ctx, name, x.toStr().asDOMString)
   of rtUlong:
     var x: uint32
     ?ctx.fromJS(val, x)
-    element.setAttr(ctx, name, x.toStr().asDOMString)
+    htmlElement.asElement.setAttr(ctx, name, x.toStr().asDOMString)
   of rtUlongGz:
     var x: uint32
     ?ctx.fromJS(val, x)
     if x > 0:
-      element.setAttr(ctx, name, x.toStr().asDOMString)
+      htmlElement.asElement.setAttr(ctx, name, x.toStr().asDOMString)
   of rtDoubleGz, rtDoubleGzClamp:
     var x: float64
     ?ctx.fromJS(val, x)
     if classify(x) in {fcInf, fcNegInf, fcNan}:
       return JS_ThrowTypeError(ctx, "double expected")
     if x > 0:
-      element.setAttr(ctx, name, dtoa(x).asDOMString)
+      htmlElement.asElement.setAttr(ctx, name, dtoa(x).asDOMString)
     elif entry.t == rtDoubleGzClamp:
-      element.setAttr(ctx, name, domStr("0"))
+      htmlElement.asElement.setAttr(ctx, name, domStr("0"))
   of rtForm: discard
   return JS_UNDEFINED
 
@@ -7141,7 +7154,7 @@ proc jsReflectEventGet(ctx: JSContext; this: JSValueConst; magic: cint):
   var element: ptr HTMLElementObj
   ?ctx.fromJS(this, element)
   let name = StaticAtom(magic)
-  let this = Element(element).getEventTarget(name)
+  let this = HTMLElement(element).getEventTarget(name)
   if this == nil:
     return JS_UNDEFINED
   return ctx.eventReflectGetImpl(this, name)
@@ -7151,7 +7164,7 @@ proc jsReflectEventSet(ctx: JSContext; this, val: JSValueConst; magic: cint):
   var element: ptr HTMLElementObj
   ?ctx.fromJS(this, element)
   let name = StaticAtom(magic)
-  let target = Element(element).getEventTarget(name)
+  let target = HTMLElement(element).getEventTarget(name)
   if target == nil:
     return JS_UNDEFINED
   return ctx.eventReflectSetImpl(target, val, name)
@@ -7434,7 +7447,7 @@ proc clickSummary*(this: HTMLElement; ctx: JSContext) =
     if root != nil:
       parent = root.host
   if parent.tagType == ttDetails:
-    let u = parent.findAttr(satOpen)
+    let u = parent.findAttr(satOpen.view())
     if u == uint32.high:
       parent.setAttr(ctx, satOpen, domStr(""))
     else:
@@ -8161,11 +8174,10 @@ jsClassDef(HTMLTableElement):
     ctx.insertBeforeUndefined(this.asParentNode, HTMLElement(sect).asNode,
       jsNull(this.asParentNode.firstChild))
 
-  proc tBodies(this: HTMLTableElement): HTMLCollection {.jsnfget.} =
-    this.asParentNode.getChildrenOf(cnTBodies, cmChildren, ttTbody)
-
-  proc rows(this: HTMLTableElement): HTMLCollection {.jsnfget.} =
-    this.asParentNode.getHTMLCollection(isRowOf, cmSubtree, cnRows)
+  proc getHTMLCollection(ctx: JSContext; this: HTMLTableElement;
+      name: CollectionName): JSValue {.jsmfget("tBodies", cnTBodies),
+      jsmfget("rows", cnTableRows).} =
+    ctx.toJSNew(this.asParentNode.getHTMLCollection(name))
 
   proc createTableChild(ctx: JSContext; this: HTMLTableElement;
       tagType: TagType): Element {.jsmfunc("createCaption", ttCaption),
@@ -8193,7 +8205,7 @@ jsClassDef(HTMLTableElement):
 
   proc insertRow(ctx: JSContext; this: HTMLTableElement; index: int32 = -1):
       Opt[HTMLElement] {.jsfunc.} =
-    let rows = this.rows()
+    let rows = this.asParentNode.getHTMLCollection(cnTableRows)
     if rows == nil:
       JS_ThrowOutOfMemory(ctx)
       return err()
@@ -8216,7 +8228,7 @@ jsClassDef(HTMLTableElement):
 
   proc deleteRow(ctx: JSContext; this: HTMLTableElement; index: int32 = -1):
       Opt[void] {.jsfunc.} =
-    let rows = this.rows()
+    let rows = this.asParentNode.getHTMLCollection(cnTableRows)
     if rows == nil:
       JS_ThrowOutOfMemory(ctx)
       return err()
@@ -8227,11 +8239,14 @@ jsClassDef(HTMLTableSectionElement):
   jsextends HTMLElementDef
 
   proc rows(this: HTMLTableSectionElement): HTMLCollection {.jsnfget.} =
-    this.asParentNode.getChildrenOf(cnRows, cmChildren, ttTr)
+    this.asParentNode.getHTMLCollection(cnSectionRows)
 
   proc insertRow(ctx: JSContext; this: HTMLTableSectionElement;
       index: int32 = -1): Opt[HTMLElement] {.jsfunc.} =
     let rows = this.rows()
+    if rows == nil:
+      JS_ThrowOutOfMemory(ctx)
+      return err()
     let nrows = rows.asCollection.getLength()
     if index < -1 or index > int64(nrows):
       JS_ThrowDOMException(ctx, "IndexSizeError", "index out of bounds")
@@ -8257,13 +8272,15 @@ jsClassDef(HTMLTableRowElement):
   jsextends HTMLElementDef
 
   proc cells(this: HTMLTableRowElement): HTMLCollection {.jsnfget.} =
-    this.asParentNode.getChildrenOf(cnCells, cmChildren, ttTd, ttTh)
+    this.asParentNode.getHTMLCollection(cnCells)
 
   proc rowIndex(this: HTMLTableRowElement): int {.jsfget.} =
     let table = this.asNode.findAncestor(ttTable) as HTMLTableElement
     if table == nil:
       return -1
-    let rows = table.rows()
+    let rows = table.asParentNode.getHTMLCollection(cnTableRows)
+    if rows == nil:
+      return -1
     rows.asCollection.findNode(this.asNode)
 
   proc sectionRowIndex(this: HTMLTableRowElement): int {.jsfget.} =
@@ -8272,7 +8289,8 @@ jsClassDef(HTMLTableRowElement):
       return this.rowIndex()
     if (let parent = parent as HTMLTableSectionElement; parent != nil):
       let rows = parent.rows()
-      return rows.asCollection.findNode(this.asNode)
+      if rows != nil:
+        return rows.asCollection.findNode(this.asNode)
     return -1
 
 # <template>
@@ -8403,9 +8421,6 @@ proc newHTMLElementInternal(tagType: TagType; document: Document):
   else: discard
   # These interfaces only have reflectors, which we can implement without a
   # Nim type.
-  #TODO probably we could do this for a lot more by taking HTMLElement as
-  # `this'; then, fromJSThis will still work as expected as we are passing
-  # the class id there.
   let classid = case tagType
   of ttOptgroup: HTMLOptGroupElementDef.id
   of ttH1, ttH2, ttH3, ttH4, ttH5, ttH6: HTMLHeadingElementDef.id

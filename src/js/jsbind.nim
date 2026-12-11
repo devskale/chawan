@@ -591,7 +591,8 @@ proc readParams(gen: var JSFuncGenerator; fun: NimNode) =
       inc gen.i
     elif gen.funcParams[gen.i].t.eqIdent("JSRuntime"):
       inc gen.i # special case for finalizers that have a JSRuntime param
-  chaAssert length in 0..255
+  if length notin 0..255:
+    error("too few function parameters (maybe missing this or magic?)")
   gen.length = uint8(length)
 
 template getJSParams(): untyped =
@@ -1209,6 +1210,14 @@ proc jsClassTypeRecurse(markList, finList, recList: NimNode) =
       for i in 0 ..< it.len - 2:
         var varNode = it[i]
         if varNode.kind == nnkPragmaExpr:
+          if varNode[1].kind == nnkPragma:
+            var cursor = false
+            for ident in varNode[1]:
+              if ident.eqIdent("cursor"):
+                cursor = true
+                break
+            if cursor:
+              continue
           varNode = varNode[0]
         if varNode.kind == nnkPostfix:
           varNode = varNode[1]
