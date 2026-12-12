@@ -1042,8 +1042,8 @@ proc importSheetFinish(window: Window; this: SheetElement;
   env.sheets[i] = res
   inc env.loaded
   if env.loaded == env.sheets.len:
-    var head: CSSStylesheet = env.sheet
-    var tail: CSSStylesheet = env.sheet
+    var head = move(env.sheet)
+    var tail = head
     for res in env.sheets:
       if res.head != nil:
         #TODO check import media query here
@@ -1062,18 +1062,19 @@ proc parseStylesheet(window: Window; this: SheetElement; s: Str;
   let title = this.asElement.attr(satTitle)
   let sheet = s.parseStylesheet(title, baseURL, window.settings, coAuthor,
     layer)
-  if sheet.s.importList.len == 0:
+  let importList = move(sheet.s.importList)
+  if importList.len == 0:
     let res = LoadSheetResult(head: sheet, tail: sheet)
     finish(window, this, res, parseEnv, i)
   else:
     var env = ParseSheetEnv(
       sheet: sheet,
-      sheets: newSeq[LoadSheetResult](sheet.s.importList.len),
+      sheets: newSeq[LoadSheetResult](importList.len),
       finish: finish,
       parent: parseEnv,
       i: i
     )
-    for i, it in sheet.s.importList.mypairs:
+    for i, it in importList.mypairs:
       inc window.remoteSheetNum
       window.loadSheet(this, it.url, charset, it.layer, importSheetFinish,
         i, env)
@@ -1115,13 +1116,13 @@ type
     i: int
     parseEnv: ParseSheetEnv
 
-proc onFinishCSSText(response: Response; success: bool) =
-  let env = LoadSheetEnv(response.opaque)
+proc onFinishCSSText(response: Response; opaque: RootRef; success: bool) =
+  let env = LoadSheetEnv(opaque)
   let window = env.window
   let this = env.this
   let finish = env.finish
   if success:
-    let buf = response.onFinishGrowbuf()
+    let buf = env.takeBuf()
     let charset = env.charset
     let s = buf.toStr().cssDecode(charset)
     window.parseStylesheet(this, s, env.url, charset, env.layer, finish,
@@ -3768,6 +3769,7 @@ proc applyUASheet*(document: Document) =
   const ua = str(staticRead"res/ua.css")
   let sheet = parseStylesheet(ua, str(""), URL(nil), document.window.settings,
     coUserAgent, CAtomNull)
+  chaDebugAssert sheet.s.importList.len == 0
   document.uaSheetsHead = sheet
   let root = document.asParentNode.firstElementChild
   if root != nil:
@@ -3779,6 +3781,7 @@ proc applyQuirksSheet*(document: Document) =
   const quirks = str(staticRead"res/quirk.css")
   let sheet = parseStylesheet(quirks, str(""), URL(nil),
     document.window.settings, coUserAgent, CAtomNull)
+  chaDebugAssert sheet.s.importList.len == 0
   document.uaSheetsHead.next = sheet
   let root = document.asParentNode.firstElementChild
   if root != nil:
@@ -3789,6 +3792,7 @@ proc applyUserSheets*(document: Document; user: openArray[Str]) =
   for s in user:
     let sheet = parseStylesheet(s, str(""), URL(nil), document.window.settings,
       coUser, CAtomNull)
+    sheet.s.importList = @[]
     if tail != nil:
       tail.next = sheet
     else:
@@ -4746,10 +4750,7 @@ jsClassDef(DOMTokenList):
 
   proc names(ctx: JSContext; this: DOMTokenList): JSPropertyEnumList
       {.jspropnames.} =
-    var list = newJSPropertyEnumList(ctx, uint32(this.toks.len))
-    for u in 0 ..< this.toks.len:
-      list.add(u)
-    list
+    newJSPropertyEnumListIndices(ctx, uint32(this.toks.len))
 
   proc getter(ctx: JSContext; this: DOMTokenList; atom: JSAtom): JSValue
       {.jsgetownprop.} =
@@ -4828,11 +4829,7 @@ jsClassPublicDef(NodeList):
 
   proc names(ctx: JSContext; this: NodeList): JSPropertyEnumList
       {.jspropnames.} =
-    let L = this.length
-    var list = newJSPropertyEnumList(ctx, L)
-    for u in 0 ..< L:
-      list.add(u)
-    return list
+    newJSPropertyEnumListIndices(ctx, this.asCollection.getLength())
 
 # HTMLCollection
 template asHTMLCollection*[T: HTMLCollectionObj](x: JSRef[T]): HTMLCollection =
@@ -4872,14 +4869,9 @@ jsClassPublicDef(HTMLCollection):
 
   proc names*(ctx: JSContext; this: HTMLCollection): JSPropertyEnumList
       {.jspropnames.} =
-    let L = this.length
-    var list = newJSPropertyEnumList(ctx, L)
-    for u in 0 ..< L:
-      list.add(u)
-    for u in 0 ..< L:
-      let element = this.item(u)
-      if element == nil:
-        continue
+    var list = newJSPropertyEnumListIndices(ctx, this.asCollection.getLength())
+    for node in this.snapshot:
+      let element = node as Element
       if element.id != satUempty:
         list.incl(element.id.toStr())
       if element.namespaceURI == satNamespaceHTML and
@@ -4908,11 +4900,7 @@ jsClassDef(HTMLAllCollection):
 
   proc names(ctx: JSContext; this: HTMLAllCollection): JSPropertyEnumList
       {.jspropnames.} =
-    let L = this.length
-    var list = newJSPropertyEnumList(ctx, L)
-    for u in 0 ..< L:
-      list.add(u)
-    return list
+    newJSPropertyEnumListIndices(ctx, this.asCollection.getLength())
 
 # Attr
 proc newAttr(element: Element; dataIdx: uint32): Attr =
@@ -5042,9 +5030,7 @@ jsClassDef(NamedNodeMap):
   proc names(ctx: JSContext; map: NamedNodeMap): JSPropertyEnumList
       {.jspropnames.} =
     let len = map.element.attrs.len
-    var list = newJSPropertyEnumList(ctx, len)
-    for u in 0 ..< len:
-      list.add(u)
+    var list = newJSPropertyEnumListIndices(ctx, len)
     let element = map.element
     let ishtml = element.namespaceURI == satNamespaceHTML and
       not element.asNode.document.isxml
@@ -5980,8 +5966,10 @@ jsClassPublicDef(Element):
 
   jsget Element, namespaceURI
   jsget Element, localName
-  jsget Element, id
+  jsmget Element, id
   jsget Element, tagName
+  #TODO slot should be unscopable
+  jsmget Element, slot
 
   proc getClassList(this: Element): DOMTokenList {.jsnfget: "classList".} =
     this.getDOMTokenList(this.classList, satClass)
@@ -6312,10 +6300,6 @@ jsClassPublicDef(Element):
     element.delAttr(ctx, u)
     return ctx.toJS(attr)
 
-  proc setId(ctx: JSContext; element: Element; id: sink DOMString) {.
-      jsfset: "id".} =
-    element.setAttr(ctx, satId, id)
-
   proc focus*(element: Element) {.jsfunc.} =
     let document = element.asNode.document
     let window = document.window
@@ -6406,9 +6390,8 @@ jsClassPublicDef(Element):
       jsfset: "style".} =
     element.setAttr(ctx, satStyle, s.asDOMString)
 
-  #TODO slot should be unscopable
   proc attr*(element: Element; name: StaticAtom): Str {.
-      jsmfget("className", satClass), jsmfget("slot", satSlot).} =
+      jsmfget("className", satClass).} =
     let u = element.findAttr(name)
     if u != uint32.high:
       return element.getAttr(u)
@@ -6417,7 +6400,7 @@ jsClassPublicDef(Element):
 
   proc setAttrMagic(ctx: JSContext; element: Element; magic: StaticAtom;
       name: sink DOMString) {.jsmfset("className", satClass),
-      jsmfset("slot", satSlot).} =
+      jsmfset("slot", satSlot), jsmfset("id", satId).} =
     element.setAttr(ctx, magic, name)
 
   proc innerText(ctx: JSContext; this: Element): JSValue {.jsfget,
@@ -7290,14 +7273,14 @@ type ToBlobEnv {.final.} = ref object of BlobOpaque
   this: HTMLCanvasElement
   url: URL
 
-proc onFinishToBlob(response: Response; success: bool) =
-  let env = ToBlobEnv(response.opaque)
+proc onFinishToBlob(response: Response; opaque: RootRef; success: bool) =
+  let env = ToBlobEnv(opaque)
   let ctx = move(env.ctx)
   let callback = move(env.callback)
   let this = env.this
   if not success:
     return
-  let blob = response.onFinishBlob()
+  let blob = response.onFinishBlob(env)
   let jsBlob = trace(ctx.p.toJSNew(blob))
   if JS_IsException(jsBlob.vc):
     return
@@ -7790,8 +7773,8 @@ type
     onComplete: OnCompleteProc
     options: ScriptOptions
 
-proc onFinishFetchModule(response: Response; success: bool) =
-  let env = FetchModuleEnv(response.opaque)
+proc onFinishFetchModule(response: Response; opaque: RootRef; success: bool) =
+  let env = FetchModuleEnv(opaque)
   let url = env.url
   let window = env.window
   let settings = env.settings
@@ -7805,7 +7788,7 @@ proc onFinishFetchModule(response: Response; success: bool) =
     settings.moduleMap.put(url, moduleType, res)
     element.onComplete(res)
   elif contentType.isJavaScriptType():
-    let source = response.onFinishGrowbuf().toStr().toValidUTF8()
+    let source = env.takeBuf().toStr().toValidUTF8()
     let res = ctx.newJSModuleScript(source, url, env.options, settings)
     #TODO can't we just return null from newJSModuleScript?
     if JS_IsException(res.script.record.vc):

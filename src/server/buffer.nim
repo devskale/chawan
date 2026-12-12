@@ -668,7 +668,7 @@ proc rewind(bc: BufferContext; data: InputData; offset: uint64): bool =
   bc.bytesRead = offset
   return true
 
-proc addPagerHandle(bc: BufferContext; stream: PosixStream) =
+proc addPagerHandle(bc: BufferContext; stream: sink PosixStream) =
   let handle = PagerHandle(stream: stream)
   bc.loader.put(handle)
   bc.loader.pollData.register(stream.fd, POLLIN)
@@ -932,17 +932,17 @@ proc cancel(bc: BufferContext; handle: PagerHandle) {.proxy.} =
   bc.state = bsLoaded
   bc.maybeReshape()
 
-proc baseURL(bc: BufferContext): URL =
-  return bc.document.baseURL
-
 proc evalJSURL(bc: BufferContext; url: URL; contentType: Str): URL =
   if bc.config.scripting == smFalse:
     return URL(nil)
   let surl = url.toStr()
   let source = surl.substr("javascript:".len).percentDecode()
   let ctx = bc.window.jsctx
-  let fileName = bc.baseURL.toStr()
+  let rt = JS_GetRuntime(ctx)
+  let fileName = bc.document.baseURL.toStr()
+  let inScript = rt.getOpaque().inScript
   let val = ctx.eval(source, fileName.toCString(), JS_EVAL_TYPE_GLOBAL)
+  rt.cleanUpScript(inScript)
   if JS_IsException(val.vc):
     bc.window.console.writeException(ctx)
     return URL(nil) # error
@@ -1728,26 +1728,29 @@ proc runBuffer(bc: BufferContext) =
           bc.window.console.error(initStrM("Exception in task from source ",
             task.source, ": ", task.ctx.getExceptionMsg()))
         rt.runMicrotasks()
+      bc.window.jsctx.logPromises(chaStderr)
       bc.maybeReshape(suppressFouc = true)
 
-proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
+proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
     attrs: WindowAttributes; ishtml: bool; charsetStack: sink seq[Charset];
-    loader: FileLoader; pstream, istream, urandom: PosixStream; cacheId: int;
-    contentType: Str; linkHintChars: sink seq[uint32];
-    schemes: sink seq[Str]; history: History) =
+    loaderStream, pstream, istream, urandom: sink PosixStream;
+    pid, cacheId: int; contentType: sink Str; linkHintChars: sink seq[uint32];
+    schemes: sink seq[Str]; history: sink History) {.noreturn.} =
   let confidence = if config.charsetOverride == csUnknown:
     ccTentative
   else:
     ccCertain
   var ctx: JSContext
   block:
+    let loader = newFileLoader(pid, loaderStream)
     let url = move(url) # so the leak check works
+    let needsBOMSniff = config.charsetOverride == csUnknown
     let bc = BufferContext(
       attrs: attrs,
       config: config,
       ishtml: ishtml,
       loader: loader,
-      needsBOMSniff: config.charsetOverride == csUnknown,
+      needsBOMSniff: needsBOMSniff,
       charsetStack: charsetStack,
       cacheId: cacheId,
       outputId: -1,
@@ -1756,7 +1759,7 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
     )
     bc.linkHintChars = new(seq[uint32])
     bc.linkHintChars[] = linkHintChars
-    if config.scripting != smFalse:
+    if bc.config.scripting != smFalse:
       ctx = rt.newJSContext()
     else:
       ctx = rt.newDummyContext()
@@ -1767,19 +1770,19 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
       quit(1)
     bc.window = newWindow(
       ctx,
-      config.scripting,
-      config.images,
-      config.styling,
-      config.autofocus,
-      config.headless,
+      bc.config.scripting,
+      bc.config.images,
+      bc.config.styling,
+      bc.config.autofocus,
+      bc.config.headless,
       addr bc.attrs,
       loader,
       url,
       urandom,
-      config.imageTypes,
-      config.userAgent,
-      config.referrer,
-      contentType,
+      bc.config.imageTypes,
+      bc.config.userAgent,
+      bc.config.referrer,
+      move(contentType),
       history
     )
     if bc.window == nil or bc.window.addScripting(ctx, url).isErr:
@@ -1791,8 +1794,8 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
     bc.window.bc = bc
     bc.charset = bc.charsetStack.pop()
     istream.setBlocking(false)
-    bc.loader.put(InputData(stream: istream))
     bc.loader.pollData.register(istream.fd, POLLIN)
+    bc.loader.put(InputData(stream: istream))
     bc.addPagerHandle(pstream)
     bc.initDecoder()
     bc.htmlParser = newHTML5ParserWrapper(bc.window, url, confidence,
@@ -1804,13 +1807,13 @@ proc launchBuffer*(rt: JSRuntime; config: BufferConfig; url: sink URL;
     bc.document.applyUserSheets(bc.config.userStyle)
     bc.document.sheetTitle = bc.config.authorStyleTitle
     bc.runBuffer()
-  # break up cycles
+    # break up cycles
+    for it in loader.data:
+      # note: we do not mark connection handle environments, so depending
+      # on the Window finalizer to do this for us would be unsound
+      loader.unset(it)
   deinitCAtomFactory()
-  history.clear()
-  for it in loader.data:
-    loader.unset(it)
   let rt = JS_GetRuntime(ctx)
-  ctx.logPromises(chaStderr)
   ctx.free()
   rt.free()
   quit(0)
