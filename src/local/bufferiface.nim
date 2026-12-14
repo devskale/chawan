@@ -357,11 +357,12 @@ proc getClassID*(t: typedesc[BufferInit]): JSClassID
 proc getClassID(t: typedesc[Highlight]): JSClassID
 
 # BufferInit
-proc newBufferInit*(config: BufferConfig; loaderConfig: LoaderClientConfig;
-    url: URL; request: Request; attrs: WindowAttributes; title: sink Str;
-    redirectDepth: int; flags: set[BufferInitFlag];
-    contentType, filterCmd: sink Str; charsetStack: seq[Charset];
-    historyOrigin: sink Str; metaRefresh: MetaRefresh): BufferInit =
+proc newBufferInit*(ctx: JSContext; config: BufferConfig;
+    loaderConfig: LoaderClientConfig; url: URL; request: Request;
+    attrs: WindowAttributes; title: sink Str; redirectDepth: int;
+    flags: set[BufferInitFlag]; contentType, filterCmd: sink Str;
+    charsetStack: seq[Charset]; historyOrigin: sink Str;
+    metaRefresh: MetaRefresh): BufferInit =
   let cacheId = if request.url.schemeType == stCache:
     parseInt32(request.url.pathname.toOpenArray()).get(-1)
   else:
@@ -375,7 +376,7 @@ proc newBufferInit*(config: BufferConfig; loaderConfig: LoaderClientConfig;
   if contentType != "":
     flags.incl(bifForceType)
   let shortContentType = contentType.untilLower(';')
-  jsNew BufferInitObj(
+  ctx.jsNew BufferInitObj(
     config: config,
     loaderConfig: loaderConfig,
     title: title,
@@ -463,11 +464,11 @@ jsClassPublicDef(BufferInit):
 
   proc mark(rt: JSRuntime; init: BufferInit; markFunc: JS_MarkFunc) {.jsmark.} =
     rt.markObj(init.loaderConfig.originURL, markFunc)
-    rt.markObj(init.loaderConfig.defaultHeaders, markFunc)
     rt.markObj(init.loaderConfig.proxy, markFunc)
 
-  proc newBufferInit*(url: URL; init: BufferInit): BufferInit {.jsctor.} =
-    jsNew BufferInitObj(
+  proc newBufferInit*(ctx: JSContext; url: URL; init: BufferInit): BufferInit
+      {.jsctor.} =
+    ctx.jsNew BufferInitObj(
       config: init.config,
       loaderConfig: init.loaderConfig,
       title: init.title,
@@ -576,11 +577,11 @@ jsClassPublicDef(BufferInit):
     init.flags.incl(bifMailcapCancel)
 
 # BufferInterface
-proc newBufferInterface*(stream: PosixStream; loader: FileLoader;
-    phandle: ProcessHandle; attrsp: ptr WindowAttributes; init: BufferInit):
-    BufferInterface =
+proc newBufferInterface*(ctx: JSContext; stream: PosixStream;
+    loader: FileLoader; phandle: ProcessHandle; attrsp: ptr WindowAttributes;
+    init: BufferInit): BufferInterface =
   inc phandle.refc
-  jsNew BufferInterfaceObj(
+  ctx.jsNew BufferInterfaceObj(
     phandle: phandle,
     packetid: 1, # ids below 1 are invalid
     stream: stream,
@@ -1513,8 +1514,8 @@ jsClassPublicDef(BufferInterface):
     return addPromise[LoadResult](ctx, iface)
 
   proc readSuccess(ctx: JSContext; iface: BufferInterface; s: Str;
-      blob = jsNull(WebFile)): JSValue {.jsfunc.} =
-    let fd = if blob != nil: dup(WebFile(blob).fd) else: -1
+      blob = WebFile(nil)): JSValue {.jsfunc.} =
+    let fd = if blob != nil: dup(blob.fd) else: -1
     ctx.withPacketWriter iface, bcReadSuccess, w:
       w.swrite(s.toOpenArray())
       w.swrite(fd != -1)
@@ -1598,7 +1599,7 @@ jsClassPublicDef(BufferInterface):
 
   proc addSearchHighlight(ctx: JSContext; iface: BufferInterface;
       x1, y1, x2, y2: int): JSValue {.jsfunc.} =
-    let highlight = jsNew HighlightObj(
+    let highlight = ctx.jsNew HighlightObj(
       t: hltSearch,
       x1: x1,
       y1: y1,
@@ -1613,7 +1614,7 @@ jsClassPublicDef(BufferInterface):
 
   proc startSelection(ctx: JSContext; iface: BufferInterface; t: SelectionType;
       mouse: bool; x1, y1, x2, y2: int): Highlight {.jsnfunc.} =
-    let highlight = jsNew HighlightObj(
+    let highlight = ctx.jsNew HighlightObj(
       t: hltSelect,
       selectionType: t,
       x1: x1,
