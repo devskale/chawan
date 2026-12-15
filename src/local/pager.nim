@@ -229,7 +229,7 @@ proc onReadCookieStream(response: Response; opaque: RootRef) =
     var headers: seq[ByteString] = @[]
     while i < opaque.buffer.len:
       let j = opaque.buffer.toOpenArray().findOrLen({'\n', '\r'}, i)
-      headers.add(initStr(opaque.buffer.toOpenArray(i, j - 1)).asByteString)
+      headers.add(opaque.buffer.substr(i, j - 1).asByteString)
       i = j + 1
     let cookieJar = pager.cookieJars.getOrDefault(jarId.toOpenArray())
     let url = parseURL0(urls)
@@ -340,16 +340,14 @@ proc newPager*(config: Config; forkserver: ForkServer; ctx: JSContext;
   pager.loader.fetch(request, initCookieStream, cookieStreamOpaque)
   block history:
     let hist = newHistory(pager.config{"historySize"}, getUnixSeconds())
-    let ps = newPosixStream(pager.config{"historyFile"})
-    if ps != nil:
-      if hist.parse(ps).isErr:
+    if f := chafile.afopen(pager.config{"historyFile"}, "r"):
+      if hist.parse(f).isErr:
         hist.transient = true
         pager.alert(str("failed to read history"))
     pager.lineHist[lmLocation] = hist
   block cookie:
-    let ps = newPosixStream(pager.config{"cookieFile"})
-    if ps != nil:
-      if pager.cookieJars.parse(ps, pager.alerts).isErr:
+    if file := chafile.afopen(pager.config{"cookieFile"}, "r"):
+      if pager.cookieJars.parse(file, pager.alerts).isErr:
         pager.cookieJars.transient = true
         pager.alert(str("failed to read cookies"))
   pager.loadAutoMailcap()
@@ -794,6 +792,8 @@ proc loadCachedImage0(opaque: RootRef; response: Response) =
 
 proc loadCachedImage(pager: Pager; iface: BufferInterface; bmp: NetworkBitmap;
     width, height, offx, erry, dispw: int) =
+  if bifCrashed in iface.init.flags:
+    return # shareCachedItem will fail, so suppress its error message
   let cachedImage = CachedImage(
     bmp: bmp,
     width: width,
@@ -1833,7 +1833,9 @@ proc handleRead(pager: Pager; ctx: JSContext; fd: cint): JSValue =
         if pager.bufferIface == iface and iface.refreshStatus:
           pager.showAlerts()
         iface.refreshStatus = false
-      of irException: pager.console.writeException(ctx)
+      of irException:
+        pager.console.writeException(ctx)
+        pager.ifaceDead(ctx, iface)
       of irEOF: pager.ifaceDead(ctx, iface)
     elif data of MailcapWriteItem:
       pager.handleReadMailcap(MailcapWriteItem(data))

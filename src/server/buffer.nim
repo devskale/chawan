@@ -33,7 +33,6 @@ import io/packetwriter
 import io/poll
 import io/timeout
 import js/fromjs
-import js/jsbind
 import js/jsopaque
 import js/jsref
 import js/jstypes
@@ -53,7 +52,6 @@ import utils/lrewrap
 import utils/luwrap
 import utils/opt
 import utils/strwidth
-import utils/tabutil
 import utils/twtstr
 
 type
@@ -66,6 +64,7 @@ type
     prevHover: Element
     next: PagerHandle
     hoverText: array[HoverType, Str]
+    toggleImagesState: tuple[element: Element; pos: PagePos]
 
   BufferContext {.final.} = ref object of RootObj
     firstBufferRead: bool
@@ -725,6 +724,28 @@ proc finishLoad(bc: BufferContext; data: InputData) =
   bc.outputId = -1
   data.stream.sclose()
 
+proc saveCursorPos(bc: BufferContext; x, y: int):
+    tuple[element: Element; pos: PagePos] =
+  let element = bc.getCursorElement(x, y)
+  let box = if element != nil: CSSBox(element.box) else: nil
+  let offset = if box != nil: box.render.offset else: offset(0'lu, 0'lu)
+  let ppc = bc.attrs.ppc.toLUnit()
+  let ppl = bc.attrs.ppl.toLUnit()
+  let dx = x - (offset.x div ppc).toInt()
+  let dy = y - (offset.y div ppl).toInt()
+  return (element, (dx, dy))
+
+proc restoreCursorPos(bc: BufferContext; element: Element; pos: PagePos):
+    PagePos =
+  if element != nil and element.box != nil:
+    let offset = CSSBox(element.box).render.offset
+    let ppc = bc.attrs.ppc.toLUnit()
+    let ppl = bc.attrs.ppl.toLUnit()
+    let x = (offset.x div ppc).toInt() + pos.x
+    let y = (offset.y div ppl).toInt() + pos.y
+    return (x, y)
+  return pos
+
 proc headlessMustWait(bc: BufferContext): bool =
   let rt = JS_GetRuntime(bc.window.realm)
   return bc.config.scripting != smFalse and
@@ -779,7 +800,9 @@ proc imageLoaded(bc: RootRef) {.exportc: "cha_$1".} =
       bc.resolveLoad(handle, bc.window.loadedImageNum,
         bc.window.remoteImageNum)
     if handle.hasTask(bcToggleImages):
-      handle.resolveTask(bcToggleImages, bc.config.images)
+      let state = move(handle.toggleImagesState)
+      let pos = bc.restoreCursorPos(state.element, state.pos)
+      handle.resolveTask(bcToggleImages, pos)
   if bc.window.loadedImageNum == bc.window.remoteImageNum:
     if bc.state == bsLoadingImages:
       bc.imagesLoaded()
@@ -898,22 +921,11 @@ proc forceReshape(bc: BufferContext; handle: PagerHandle) {.proxy.} =
 
 proc windowChange(bc: BufferContext; handle: PagerHandle;
     attrs: WindowAttributes; x, y: int): PagePos {.proxy.} =
-  let element = bc.getCursorElement(x, y)
-  let box = if element != nil: CSSBox(element.box) else: nil
-  let offset = if box != nil: box.render.offset else: offset(0'lu, 0'lu)
-  let ppc = attrs.ppc.toLUnit()
-  let ppl = attrs.ppl.toLUnit()
-  let dx = x - (offset.x div ppc).toInt()
-  let dy = y - (offset.y div ppl).toInt()
+  let (element, pos) = bc.saveCursorPos(x, y)
   bc.attrs = attrs
   bc.window.windowChange()
   bc.maybeReshape()
-  if element != nil and element.box != nil:
-    let offset = CSSBox(element.box).render.offset
-    let x = (offset.x div ppc).toInt() + dx
-    let y = (offset.y div ppl).toInt() + dy
-    return (x, y)
-  return (x, y)
+  return bc.restoreCursorPos(element, pos)
 
 proc cancel(bc: BufferContext; handle: PagerHandle) {.proxy.} =
   if bc.state == bsLoaded:
@@ -1339,7 +1351,8 @@ proc select(bc: BufferContext; handle: PagerHandle; selected: int32):
   return initClickResult()
 
 proc setStyleSet(bc: BufferContext; handle: PagerHandle; styling: bool;
-    title: Str) {.proxy.} =
+    title: Str; x, y: int): PagePos {.proxy.} =
+  let (element, pos) = bc.saveCursorPos(x, y)
   let oldStyling = bc.config.styling
   bc.window.settings.styling = styling
   bc.config.styling = styling
@@ -1355,6 +1368,7 @@ proc setStyleSet(bc: BufferContext; handle: PagerHandle; styling: bool;
         elif (let style = desc as HTMLStyleElement; style != nil):
           style.updateSheet()
     bc.maybeReshape()
+  return bc.restoreCursorPos(element, pos)
 
 proc readCanceled(bc: BufferContext; handle: PagerHandle) {.proxy.} =
   bc.restoreFocus()
@@ -1514,11 +1528,11 @@ proc markURL(bc: BufferContext; handle: PagerHandle) {.proxy.} =
             replacement.asNode)
   bc.maybeReshape()
 
-proc toggleImages(bc: BufferContext; handle: PagerHandle): bool {.
-    proxy: pfTask.} =
+proc toggleImages(bc: BufferContext; handle: PagerHandle; x, y: int): PagePos
+    {.proxy: pfTask.} =
+  let (element, pos) = bc.saveCursorPos(x, y)
   bc.config.images = not bc.config.images
   bc.window.settings.images = bc.config.images
-  bc.window.svgCache.clear()
   for element in bc.document.asParentNode.descendants:
     if (let img = element as HTMLImageElement; img != nil):
       bc.window.loadImage(img)
@@ -1528,9 +1542,10 @@ proc toggleImages(bc: BufferContext; handle: PagerHandle): bool {.
     # if images were enabled, we reshape after imageLoaded (unless there
     # are no images at all)
     bc.maybeReshape()
-  else:
-    bc.savetask = true
-  return bc.config.images
+    return bc.restoreCursorPos(element, pos)
+  bc.savetask = true
+  handle.toggleImagesState = (element, pos)
+  return (0, 0)
 
 proc findLeaf(box: CSSBox; element: Element): CSSBox =
   for it in box.children:
@@ -1711,8 +1726,8 @@ proc runBuffer(bc: BufferContext) =
 
 proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
     attrs: WindowAttributes; ishtml: bool; charsetStack: sink seq[Charset];
-    loaderStream, pstream, istream, urandom: sink PosixStream;
-    pid, cacheId: int; contentType: sink Str; linkHintChars: sink seq[uint32];
+    loaderStream, pstream, istream: sink PosixStream; pid, cacheId: int;
+    contentType: sink Str; linkHintChars: sink seq[uint32];
     schemes: sink seq[Str]; history: sink History) {.noreturn.} =
   let confidence = if config.charsetOverride == csUnknown:
     ccTentative
@@ -1756,7 +1771,6 @@ proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
       addr bc.attrs,
       loader,
       url,
-      urandom,
       bc.config.imageTypes,
       bc.config.userAgent,
       bc.config.referrer,
@@ -1792,6 +1806,8 @@ proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
       # note: we do not mark connection handle environments, so depending
       # on the Window finalizer to do this for us would be unsound
       loader.unset(it)
+    if bc.window.history != nil:
+      bc.window.history.clear()
   deinitCAtomFactory()
   rt.free()
   quit(0)

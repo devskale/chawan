@@ -1212,8 +1212,9 @@ proc fireLoadTask(ctx: JSContext; env: JSTaskEnv): Opt[void] =
 
 proc loadImageFinish(opaque: RootRef; response: Response) =
   let cachedURL = CachedURLImage(opaque)
-  #TODO this won't work with iframes (window may be nil)
-  let window {.cursor.} = cachedURL.window[]
+  let window = cachedURL.window[]
+  if window == nil:
+    return
   let shared = move(cachedURL.shared)
   if response == nil:
     window.imageLoaded()
@@ -1238,7 +1239,7 @@ proc loadImageFinish(opaque: RootRef; response: Response) =
   )
   cachedURL.bmp = bmp
   for share in shared:
-    let share {.cursor.} = share[]
+    let share = share[]
     if share != nil:
       share.bitmap = bmp
       share.asElement.invalidate()
@@ -1250,7 +1251,9 @@ proc loadImageFinish(opaque: RootRef; response: Response) =
 
 proc loadImage0(opaque: RootRef; response: Response) =
   let cachedURL = CachedURLImage(opaque)
-  let window {.cursor.} = cachedURL.window[]
+  let window = cachedURL.window[]
+  if window == nil:
+    return
   if response == nil:
     window.imageLoaded()
     return
@@ -1313,6 +1316,7 @@ proc loadImageFromCache(window: Window; image: HTMLImageElement; surl: Str):
     return false
   if cachedURL.expiry > getUnixSeconds():
     image.bitmap = cachedURL.bmp
+    image.asElement.invalidate()
     return true
   if cachedURL.loading:
     cachedURL.shared.add(image.toWeak())
@@ -5106,7 +5110,7 @@ proc normalizeAttrQName(element: Element; qualifiedName: CAtom):
     return qualifiedName.toLowerAscii()
   return qualifiedName
 
-proc findAttr(element: Element; localName: CAtom): uint32 =
+proc findAttr*(element: Element; localName: CAtom): uint32 =
   # Return the HTML attribute's index or uint32.high.
   var u = element.attrs.lowerBound(localName)
   while u < element.attrs.len:
@@ -5168,20 +5172,6 @@ proc addAccessor(element: Element; accessor: ElementAccessor;
 
 proc getCachedAttributes(element: Element): NamedNodeMap =
   element.getAccessor(satAttributes) as NamedNodeMap
-
-proc attrb*(element: Element; name: CAtom): bool =
-  #TODO we should be using findAttr(name) here, but since we
-  # have no CSS namespace support yet, that would make inline MathML & co.
-  # unaccessible from CSS.  So until that's implemented this will have
-  # to do.
-  element.findAttrQName(name) != uint32.high
-
-proc attr*(element: Element; name: CAtom): StrNil =
-  #TODO see above
-  let u = element.findAttrQName(name)
-  if u != uint32.high:
-    return element.attrs[u].value.toStrNil()
-  str(nil)
 
 proc attrl*(element: Element; s: StaticAtom): Opt[int32] =
   return parseInt32(element.attr(s).toOpenArray())
