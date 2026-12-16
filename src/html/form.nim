@@ -438,17 +438,17 @@ jsClassDef(HTMLFormControlsCollection):
       name: CAtom): JSValue {.jsfunc.} =
     let nodes = this.realm.jsNew RadioNodeListObj(
       root: this.root,
-      invalid: true,
+      invalid: false, # populated manually
       atoms: newDOMTokenArray(name),
       name: cnRadioNodeList
     )
     if nodes != nil:
-      nodes.asCollectionLike.attach()
-      let len = nodes.asCollection.getLength()
-      if len == 0:
+      nodes.asCollection.populateCollectionForm()
+      if nodes.snapshot.len == 0:
         return JS_NULL
-      if len == 1:
+      if nodes.snapshot.len == 1:
         return ctx.toJS(nodes.snapshot[0])
+      nodes.asCollectionLike.attach()
     return ctx.toJSNew(nodes)
 
   proc names(ctx: JSContext; this: HTMLFormControlsCollection):
@@ -467,6 +467,28 @@ jsClassDef(HTMLFormControlsCollection):
 # RadioNodeList
 jsClassDef(RadioNodeList):
   jsextends NodeListDef
+
+  proc value(this: RadioNodeList): DOMString {.jsfget.} =
+    this.asCollection.refreshCollection()
+    for node in this.snapshot:
+      let input = node as HTMLInputElement
+      if input != nil and input.inputType == itRadio and input.checked:
+        let u = input.asElement.findAttr(satValue)
+        if u != uint32.high:
+          return input.asElement.getAttr(u).asDOMString
+        return domStr("on")
+    domStr("")
+
+  proc setValue(this: RadioNodeList; s: DOMString) {.jsfset.} =
+    this.asCollection.refreshCollection()
+    for node in this.snapshot:
+      let input = node as HTMLInputElement
+      if input != nil and input.inputType == itRadio:
+        let u = input.asElement.findAttr(satValue)
+        if u == uint32.high and s == "on" or
+            u != uint32.high and input.asElement.getAttr(u) == s.asStr:
+          input.setChecked(true)
+          break
 
 # HTMLOptionsCollection
 jsClassDef(HTMLOptionsCollection):
@@ -942,7 +964,7 @@ jsClassPublicDef(HTMLFormElement):
     return ctx.names(elements.asHTMLCollection)
 
   proc getter(ctx: JSContext; this: HTMLFormElement; atom: JSAtom): JSValue
-      {.jsgetownprop.} =
+      {.jsgetownpropall.} =
     let elements = this.elements()
     if elements == nil:
       return JS_ThrowOutOfMemory(ctx)

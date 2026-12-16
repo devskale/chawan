@@ -61,6 +61,7 @@ type
     tasks: array[BufferCommand, int]
     reportedLoad: LoadResult
     onReshapeImmediately: bool
+    stopped: bool
     prevHover: Element
     next: PagerHandle
     hoverText: array[HoverType, Str]
@@ -263,7 +264,7 @@ proc getCursorElement(bc: BufferContext; cursorx, cursory: int): Element =
     return Element(nil)
   let i = bc.lines[cursory].findFormatN(cursorx) - 1
   if i >= 0:
-    return bc.lines[cursory].formats[i].node
+    return bc.lines[cursory].formats[i].node[]
   return Element(nil)
 
 proc getCursorClickable(bc: BufferContext; cursorx, cursory: int): Element =
@@ -299,7 +300,7 @@ proc findPrevLink(bc: BufferContext; handle: PagerHandle;
     # line (for cursorLinkNavUp).
     i = bc.lines[cursory].formats.len
   elif i >= 0:
-    link = bc.lines[cursory].formats[i].node.getClickable()
+    link = bc.lines[cursory].formats[i].node[].getClickable()
   dec i
   var ly = 0 # last y
   var lx = 0 # last x
@@ -309,7 +310,7 @@ proc findPrevLink(bc: BufferContext; handle: PagerHandle;
       i = line.formats.len - 1
     while i >= 0:
       let format = line.formats[i]
-      let fl = format.node.getClickable()
+      let fl = format.node[].getClickable()
       if fl != nil and fl != link:
         # go to beginning of link
         ly = y
@@ -317,7 +318,7 @@ proc findPrevLink(bc: BufferContext; handle: PagerHandle;
         # on the current line
         while i >= 0:
           let format = line.formats[i]
-          let nl = format.node.getClickable()
+          let nl = format.node[].getClickable()
           if nl == fl:
             lx = format.pos
           dec i
@@ -329,7 +330,7 @@ proc findPrevLink(bc: BufferContext; handle: PagerHandle;
           let olx = lx
           while i >= 0:
             let format = line.formats[i]
-            let nl = format.node.getClickable()
+            let nl = format.node[].getClickable()
             if nl == fl:
               ly = iy
               lx = format.pos
@@ -356,12 +357,12 @@ proc findNextLink(bc: BufferContext; handle: PagerHandle;
   var i = bc.lines[cursory].findFormatN(cursorx) - 1
   var link: Element
   if i >= 0:
-    link = bc.lines[cursory].formats[i].node.getClickable()
+    link = bc.lines[cursory].formats[i].node[].getClickable()
   inc i
   for j, line in bc.lines.toOpenArray(cursory, bc.lines.high).mypairs:
     while i < line.formats.len:
       let format = line.formats[i]
-      let fl = format.node.getClickable()
+      let fl = format.node[].getClickable()
       if fl != nil and fl != link:
         inc found
         if found == n:
@@ -398,7 +399,7 @@ proc findRevNthLink(bc: BufferContext; handle: PagerHandle; i: int):
   var link: Element
   for y in countdown(bc.lines.high, 0):
     for format in bc.lines[y].formats.ritems:
-      let fl = format.node.getClickable()
+      let fl = format.node[].getClickable()
       if fl != nil and fl != link:
         inc k
         if k == i:
@@ -681,6 +682,8 @@ proc addPagerHandle(bc: BufferContext; stream: sink PosixStream) =
 
 # returns true if there are still other handles, false otherwise
 proc removePagerHandle(bc: BufferContext; handle: PagerHandle): bool =
+  if handle.stopped:
+    return false # do not close handles
   bc.loader.unregister(handle)
   handle.stream.sclose()
   if bc.handlesHead == handle:
@@ -1580,6 +1583,11 @@ proc showHints(bc: BufferContext; handle: PagerHandle; sx, sy, ex, ey: int):
   bc.maybeReshape()
   move(hints)
 
+proc stopCmd(bc: BufferContext; handle: PagerHandle; r: var PacketReader;
+    packetid: int): CommandResult =
+  handle.stopped = true
+  cmdrEOF
+
 proc submitForm(bc: BufferContext; handle: PagerHandle; cursorx, cursory: int):
     ClickResult {.proxy.} =
   var element = bc.getCursorElement(cursorx, cursory)
@@ -1631,6 +1639,7 @@ const ProxyMap = [
   bcSelect: selectCmd,
   bcSetStyleSet: setStyleSetCmd,
   bcShowHints: showHintsCmd,
+  bcStop: stopCmd,
   bcSubmitForm: submitFormCmd,
   bcToggleImages: toggleImagesCmd,
   bcUpdateHover: updateHoverCmd,
@@ -1808,7 +1817,6 @@ proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
       loader.unset(it)
     if bc.window.history != nil:
       bc.window.history.clear()
-  deinitCAtomFactory()
   rt.free()
   quit(0)
 

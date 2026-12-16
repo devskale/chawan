@@ -223,6 +223,7 @@ type
   CollectionLikeObj = object of JSRootObj
     hcache: Hash
     name*: CollectionName
+    invalid*: bool # only used in Collection, stored here to reduce padding
     root*: Node
     # If not nil, this is a live collection.
     document: JSWeakRef[DocumentObj]
@@ -231,7 +232,6 @@ type
 
   # hidden ancestor for NodeList & Collection (for code sharing)
   CollectionObj = object of CollectionLikeObj
-    invalid*: bool
     snapshot*: seq[Node]
     atoms*: DOMTokenArray
 
@@ -267,7 +267,7 @@ type
 
   DOMTokenListObj = object of ElementAccessorObj
     toks: DOMTokenArray
-    element: Element
+    element: JSWeakRef[ElementObj]
 
   DOMStringMapObj = object of ElementAccessorObj
     target: HTMLElement
@@ -472,7 +472,7 @@ type
     readonly: bool
     updating: bool
     decls*: seq[CSSDeclaration]
-    element: Element
+    element: JSWeakRef[ElementObj]
 
   CSSStyleDeclaration* = JSRef[CSSStyleDeclarationObj]
 
@@ -695,6 +695,8 @@ proc setAttr(element: Element; ctx: JSContext; name: CAtom;
   value: sink DOMString)
 proc setAttr*(element: Element; ctx: JSContext; name: StaticAtom;
   value: sink DOMString)
+proc setAttrNS(element: Element; ctx: JSContext; namespace: CAtomNullable;
+  qualifiedName: CAtom; value: sink DOMString): Opt[void]
 proc attr*(element: Element; name: StaticAtom): Str
 proc attrb*(element: Element; name: StaticAtom): bool
 proc delAttr(element: Element; ctx: JSContext; u: uint32)
@@ -2797,12 +2799,10 @@ proc getHTMLParamCollection(root: ParentNode; name: CollectionName;
     return collection as HTMLCollection
   let this = newHTMLCollection(root.asNode, name)
   if this != nil:
-    var atoms = @params
     if name == cnGetElementsByClassName:
-      for class in params[0].toStr().split(AsciiWhitespace):
-        if class.len > 0:
-          atoms.add(class.toAtom())
-    this.atoms = newDOMTokenArray(atoms)
+      this.atoms = newDOMTokenArray(params[0].toStr(), addSelf = true)
+    else:
+      this.atoms = newDOMTokenArray(params)
   this
 
 proc getElementsByTagNameImpl(root: ParentNode; tagName: CAtom):
@@ -3289,7 +3289,7 @@ proc populateCollection(this: Collection) =
     of cnFormControls, cnRadioNodeList, cnOptions, cnSelectedOptions:
       this.populateCollectionForm()
 
-proc refreshCollection(this: Collection) =
+proc refreshCollection*(this: Collection) =
   if this.invalid:
     chaAssert this.document[] != nil
     this.snapshot.setLen(0)
@@ -3655,7 +3655,7 @@ proc parseURL0Document(document: EventTarget; s: Str): URL {.
 proc invalidateCollections(document: Document) =
   for collection in document.liveCollections:
     if collection != nil and collection.name > cnTreeWalker:
-      cast[Collection](collection).invalid = true
+      collection.invalid = true
 
 proc invalidateCollections*(document: Document; name: CollectionName;
     name2 = cnStatic) =
@@ -3664,7 +3664,7 @@ proc invalidateCollections*(document: Document; name: CollectionName;
   for collection in document.liveCollections:
     if collection != nil and
         (collection.name == name or collection.name == name2):
-      cast[Collection](collection).invalid = true
+      collection.invalid = true
 
 proc invalidateCollectionsRemove(document: Document; node: Node) =
   # node will be removed
@@ -3674,8 +3674,7 @@ proc invalidateCollectionsRemove(document: Document; node: Node) =
         chaDebugAssert cast[CollectionLike](collection) of NodeIterator
         cast[NodeIterator](collection).adjustForRemoval(node)
       elif collection.name > cnTreeWalker:
-        chaDebugAssert cast[CollectionLike](collection) of Collection
-        cast[Collection](collection).invalid = true
+        collection.invalid = true
 
 proc isValidCustomElementName(atom: CAtom): bool =
   const Disallowed = [
@@ -4647,8 +4646,13 @@ jsClassRawForward(TreeWalkerDef, "TreeWalker"):
 
 # DOMTokenList
 proc update(this: DOMTokenList; ctx: JSContext; value: sink Str) =
-  if value != "" or this.element.findAttr(this.name) != uint32.high:
-    this.element.setAttr(ctx, this.name, value.asDOMString)
+  let element = this.element[]
+  if element != nil:
+    if value != "" or element.findAttr(this.name) != uint32.high:
+      element.setAttr(ctx, this.name, value.asDOMString)
+  else:
+    # element deallocated, but we still have to keep the DOMTokenList updated
+    this.toks = newDOMTokenArray(value)
 
 proc validateDOMTokens(ctx: JSContext; toks: varargs[CAtom]): Opt[void] =
   for tok in toks:
@@ -4792,7 +4796,7 @@ jsClassDef(DOMStringMap):
     return u != uint32.high
 
   proc getter(ctx: JSContext; map: DOMStringMap; name: DOMString): JSValue
-      {.jsgetownprop.} =
+      {.jsgetownpropall.} =
     let name = name.toDataStr()
     let u = map.target.asElement.findAttrQName(name)
     if u != uint32.high:
@@ -4989,6 +4993,9 @@ jsClassDef(Attr):
       return Element(nil)
     return attr.internalOwnerElement
 
+  proc specified(attr: Attr): bool {.jsfget.} =
+    true
+
 # NamedNodeMap
 proc findAttr(map: NamedNodeMap; dataIdx: uint32): int =
   for i, attr in map.attrlist.mypairs:
@@ -5013,19 +5020,49 @@ jsClassDef(NamedNodeMap):
     for attr in map.attrlist:
       rt.markObj(attr, markFunc)
 
-  proc getNamedItem(map: NamedNodeMap; qualifiedName: CAtom): Attr {.
-      jsnfunc.} =
+  proc getNamedItem(map: NamedNodeMap; qualifiedName: CAtom): Attr {.jsfunc.} =
     let u = map.element.findAttrQName(qualifiedName)
     if u != uint32.high:
       return map.getAttr(u)
     return Attr(nil)
 
   proc getNamedItemNS(map: NamedNodeMap; namespace: CAtomNullable;
-      localName: CAtom): Attr {.jsnfunc.} =
+      localName: CAtom): Attr {.jsfunc.} =
     let u = map.element.findAttrNS(CAtom(namespace), localName)
     if u != uint32.high:
       return map.getAttr(u)
     return Attr(nil)
+
+  proc setNamedItem(ctx: JSContext; map: NamedNodeMap; attr: Attr): JSValue
+      {.jsfunc, jsfunc: "setNamedItemNS".} =
+    if not (attr.internalOwnerElement of AttrDummyElement):
+      return JS_ThrowDOMException(ctx, "InUseAttributeError",
+        "attribute already in use")
+    let localName = attr.localName
+    let u = map.element.findAttrNS(attr.namespaceURI, localName)
+    let oldAttr = if u != uint32.high: map.getAttr(u) else: Attr(nil)
+    if oldAttr != attr:
+      ?map.element.setAttrNS(ctx, CAtomNullable(attr.namespaceURI), attr.name,
+        attr.value.asDOMString)
+    ctx.toJS(oldAttr)
+
+  proc removeNamedItem(ctx: JSContext; map: NamedNodeMap;
+      qualifiedName: CAtom): JSValue {.jsfunc.} =
+    let attr = map.getNamedItem(qualifiedName)
+    if attr == nil:
+      return JS_ThrowDOMException(ctx, "NotFoundError",
+        "attribute not found in element")
+    map.element.delAttr(ctx, attr.dataIdx)
+    return ctx.toJS(attr)
+
+  proc removeNamedItemNS(ctx: JSContext; map: NamedNodeMap;
+      namespace: CAtomNullable; localName: CAtom): JSValue {.jsfunc.} =
+    let attr = map.getNamedItemNS(namespace, localName)
+    if attr == nil:
+      return JS_ThrowDOMException(ctx, "NotFoundError",
+        "attribute not found in element")
+    map.element.delAttr(ctx, attr.dataIdx)
+    return ctx.toJS(attr)
 
   proc length(map: NamedNodeMap): uint32 {.jsfget.} =
     return map.element.attrs.len
@@ -5361,16 +5398,7 @@ proc reflectScriptAttr(element: Element; name: StaticAtom; value: Str):
 
 proc reflectTokens*(element: Element; arr: var DOMTokenArray; name: StaticAtom;
     value: Str) =
-  if value == "":
-    arr = DOMTokenArray(nil)
-  else:
-    var toks = newSeqOfCap[CAtom](16)
-    for x in value.split(AsciiWhitespace):
-      if x != "":
-        let a = x.toAtom()
-        if a notin toks:
-          toks.add(a)
-    arr = newDOMTokenArray(toks)
+  arr = newDOMTokenArray(value)
   let list = element.getAccessor(name) as DOMTokenList
   if list != nil:
     list.toks = arr
@@ -5922,7 +5950,7 @@ proc getDOMTokenList*(element: Element; arr: DOMTokenArray; name: StaticAtom):
   var list = element.getAccessor(name) as DOMTokenList
   if list == nil:
     list = element.realm.jsNew DOMTokenListObj(
-      element: element,
+      element: element.toWeak(),
       toks: arr
     )
     if list == nil:
@@ -6283,19 +6311,10 @@ jsClassPublicDef(Element):
 
   proc setAttributeNode(ctx: JSContext; element: Element; attr: Attr): JSValue
       {.jsfunc, jsfunc: "setAttributeNodeNS".} =
-    if not (attr.internalOwnerElement of AttrDummyElement):
-      return JS_ThrowDOMException(ctx, "InUseAttributeError",
-        "attribute already in use")
     let attributes = element.attributes
     if attributes == nil:
       return JS_ThrowOutOfMemory(ctx)
-    let localName = attr.localName
-    let u = element.findAttrNS(attr.namespaceURI, localName)
-    let oldAttr = if u != uint32.high: attributes.getAttr(u) else: Attr(nil)
-    if oldAttr != attr:
-      ?element.setAttrNS(ctx, CAtomNullable(attr.namespaceURI), attr.name,
-        attr.value.asDOMString)
-    ctx.toJS(oldAttr)
+    ctx.setNamedItem(attributes, attr)
 
   proc removeAttributeNode(ctx: JSContext; element: Element; attr: Attr):
       JSValue {.jsfunc.} =
@@ -6662,7 +6681,7 @@ proc newCSSStyleDeclaration(ctx: JSContext; element: Element; value: Str;
   # Note: element may be nil
   ctx.jsNew CSSStyleDeclarationObj(
     decls: value.parseDeclarations(),
-    element: element,
+    element: if element != nil: element.toWeak() else: weakNil(Element),
     computed: computed,
     readonly: readonly
   )
@@ -6708,7 +6727,9 @@ proc parseDeclValue(decl: var CSSDeclaration; value: CSSOMString): Opt[void] =
 
 proc updateStyleAttr(this: CSSStyleDeclaration; ctx: JSContext) =
   this.updating = true
-  this.element.setAttr(ctx, satStyle, this.cssText.asDOMString)
+  let element = this.element[]
+  if element != nil:
+    element.setAttr(ctx, satStyle, this.cssText.asDOMString)
 
 jsClassDef(CSSStyleDeclaration):
   proc cssText(this: CSSStyleDeclaration): Str {.jsfget.} =
@@ -6716,10 +6737,14 @@ jsClassDef(CSSStyleDeclaration):
       return str("")
     this.decls.toStr()
 
-  proc setCSSText(ctx: JSContext; this: CSSStyleDeclaration;
-      s: sink CSSOMString): Opt[void] {.jsfset: "cssText".} =
+  proc setCSSText(ctx: JSContext; this: CSSStyleDeclaration; s: CSSOMString):
+      Opt[void] {.jsfset: "cssText".} =
     ?ctx.checkReadOnly(this)
-    this.element.setAttr(ctx, satStyle, s.asDOMString)
+    this.decls = s.parseDeclarations()
+    let element = this.element[]
+    if element != nil:
+      this.updating = true
+      element.setAttr(ctx, satStyle, s.asDOMString)
     ok()
 
   proc length(this: CSSStyleDeclaration): uint32 =

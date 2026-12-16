@@ -538,7 +538,7 @@ proc toAtomRaw(factory: CAtomFactory; s: Str): CAtomRaw =
     factory.atomMap[int(atom)].s = s
   atom
 
-proc toAtomView*(s: openArray[char]): CAtomRaw =
+proc toAtomView(s: openArray[char]): CAtomRaw =
   let h = s.hash()
   getFactory().get(s, h)
 
@@ -551,11 +551,6 @@ proc initCAtomFactory*() =
   for sa in StaticAtom(1) .. StaticAtom.high:
     let atom = factory.toAtomRaw(sa.toStr())
     chaAssert uint32(atom) == uint32(sa)
-
-proc deinitCAtomFactory*() =
-  # make it so that we don't leak QJS strings on exit
-  for desc in factory.atomMap.mitems:
-    desc.s = str("")
 
 proc toAtomRaw(s: openArray[char]): CAtomRaw =
   return getFactory().toAtomRaw(s)
@@ -822,6 +817,8 @@ proc `=destroy`*(this: var DOMTokenArray) =
     if p.refc < uint32.high:
       dec p.refc
     if p.refc == 0:
+      for u in 0 ..< p.len:
+        `=destroy`(p.toks[u])
       dealloc(p)
 
 proc `=sink`*(x: var DOMTokenArray; y: DOMTokenArray) =
@@ -886,6 +883,30 @@ proc newDOMTokenArray*(toks: varargs[CAtom]): DOMTokenArray =
   let this = DOMTokenArray(createDOMTokenArray(int32(toks.len)))
   for i, tok in toks.mypairs:
     this[uint32(i)] = tok
+  this
+
+proc newDOMTokenArray*(value: Str; addSelf = false): DOMTokenArray =
+  var len = value.toOpenArray().count(AsciiWhitespace) + 1
+  if value.len == 0 or len > int32.high:
+    if addSelf:
+      return newDOMTokenArray(value.toAtom())
+    return DOMTokenArray(nil)
+  len += int32(addSelf)
+  let this = DOMTokenArray(createDOMTokenArray(int32(len)))
+  let start = uint32(addSelf)
+  var u = start
+  for x in value.split(AsciiWhitespace):
+    if x.len > 0:
+      let tok = x.toAtom()
+      block add:
+        for w in start ..< u:
+          if this[w] == tok:
+            break add
+        this[u] = tok
+        inc u
+  if addSelf:
+    this[0] = value.toAtom()
+  (ptr DOMTokenArrayBuffer)(this).len = u
   this
 
 proc contains*(this: DOMTokenArray; a: CAtom): bool =

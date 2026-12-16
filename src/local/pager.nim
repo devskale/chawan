@@ -399,10 +399,20 @@ proc cleanup(pager: Pager) =
   for it in pager.loader.data:
     # note: we do not mark connection handle environments, so depending on
     # the Window finalizer to do this for us would be unsound
-    pager.loader.unset(it)
+    if it != nil:
+      if pager.config{"headless"} != hmFalse and it of BufferInterfaceData:
+        BufferInterfaceData(it).iface.stop()
+      else:
+        pager.loader.pollData.unregister(it.stream.fd)
+      pager.loader.unset(it)
   for hist in pager.lineHist.myitems:
     if hist != nil:
       hist.clear()
+  if pager.config{"headless"} != hmFalse:
+    # try to wait for stopped buffer for debugging (but don't waste too
+    # much time on it)
+    pager.loader.pollData.poll(20)
+  pager.handleStderr()
   if pager.console != nil and pager.dumpConsoleFile:
     if file := chafile.afopen(pager.consoleFile, "r+"):
       var buffer {.noinit.}: array[1024, uint8]
@@ -1841,9 +1851,6 @@ proc handleRead(pager: Pager; ctx: JSContext; fd: cint): JSValue =
       pager.handleReadMailcap(MailcapWriteItem(data))
     else:
       pager.loader.onRead(fd)
-      if data of ConnectData:
-        if pager.runJSJobs(ctx).isErr:
-          return JS_EXCEPTION
   else:
     chaAssert false
   return JS_UNDEFINED
