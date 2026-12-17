@@ -173,7 +173,7 @@ type
     case t*: ClickResultType
     of crtNone: discard
     of crtOpen:
-      open*: Request
+      open*: ref RawRequest
       contentType*: Str
     of crtReadArea, crtReadText, crtReadPassword, crtReadFile:
       prompt*: Str
@@ -285,6 +285,9 @@ type
     jumpMark: PagePos
     marks: seq[Mark]
     init*: BufferInit
+    updateHoverCount: int # count of queued updateHover commands
+    updateHoverPromise: JSObject # promise for getHoverTextAsync
+    updateHoverCallback: JSCallback
 
   BufferInit* = JSRef[BufferInitObj]
 
@@ -561,7 +564,7 @@ jsClassPublicDef(BufferInit):
       ctx.toJSConst(force))
 
   proc setConnected(ctx: JSContext; init: BufferInit; connected: JSCallback):
-        JSValue {.jsfset: "connected".} =
+        JSValue {.jsfunc.} =
     if init.connected != nil:
       return JS_ThrowTypeError(ctx, "connected is already set")
     init.connected = connected
@@ -677,18 +680,16 @@ const ClickResultReadLine* = {crtReadText, crtReadPassword, crtReadFile}
 proc initClickResult*(): ClickResult =
   ClickResult(t: crtNone)
 
+proc initClickResult(open: RawRequest; contentType = str("")): ClickResult =
+  let open2 = (ref RawRequest)()
+  open2[] = open
+  ClickResult(t: crtOpen, open: open2, contentType: contentType)
+
 proc initClickResult*(open: Request; contentType = str("")): ClickResult =
   if open != nil:
-    ClickResult(t: crtOpen, open: open, contentType: contentType)
+    initClickResult(open.toRaw(), contentType)
   else:
     initClickResult()
-
-proc initClickResult*(open: RawRequest; contentType = str("")): ClickResult =
-  ClickResult(
-    t: crtOpen,
-    open: newRequest(open),
-    contentType: contentType
-  )
 
 proc initClickResult*(options: seq[SelectOption]; selected: int):
     ClickResult =
@@ -727,7 +728,7 @@ proc swrite*(w: var PacketWriter; x: ClickResult) =
   case x.t
   of crtNone: discard
   of crtOpen:
-    w.swrite(x.open)
+    w.swrite(x.open[])
     w.swrite(x.contentType)
   of crtReadArea, crtReadText, crtReadPassword, crtReadFile:
     w.swrite(x.prompt)
@@ -744,7 +745,10 @@ proc toJS(ctx: JSContext; x: ClickResult): JSValue =
   case x.t
   of crtNone: discard
   of crtOpen:
-    ?ctx.definePropertyConvert(obj, jstOpen, x.open)
+    let open = ctx.newRequest(x.open[])
+    if open == nil:
+      return JS_EXCEPTION
+    ?ctx.definePropertyConvert(obj, jstOpen, open)
     ?ctx.definePropertyConvert(obj, jstContentType, x.contentType)
   of crtSelect:
     ?ctx.definePropertyConvert(obj, jstSelected, x.selected)
@@ -1094,6 +1098,14 @@ proc updateHoverFromStream(ctx: JSContext; iface: BufferInterface;
     for (ht, s) in res:
       iface.hoverText[ht] = s
     iface.refreshStatus = true
+  dec iface.updateHoverCount
+  if iface.updateHoverCount == 0 and iface.updateHoverCallback != nil:
+    iface.updateHoverPromise = JSObject(nil)
+    let rt = JS_GetRuntime(ctx)
+    let inScript = rt.getOpaque().inScript
+    let res = ctx.call(move(iface.updateHoverCallback), JS_UNDEFINED.vc)
+    rt.cleanUpCallback(inScript)
+    return res
   return JS_UNDEFINED
 
 jsClassPublicDef(BufferInterface):
@@ -1193,6 +1205,18 @@ jsClassPublicDef(BufferInterface):
       jsmfget("hoverImage", htImage),
       jsmfget("hoverCachedImage", htCachedImage).} =
     iface.hoverText[t]
+
+  proc syncHoverText(ctx: JSContext; iface: BufferInterface): JSValue
+      {.jsfunc.} =
+    if iface.updateHoverCount == 0:
+      return JS_UNDEFINED
+    if iface.updateHoverPromise == nil:
+      var resolve: JSCallback
+      var reject: JSCallback
+      let promise = ?ctx.newPromiseCapability(resolve, reject)
+      iface.updateHoverPromise = promise
+      iface.updateHoverCallback = resolve
+    return iface.updateHoverPromise.toJSValue()
 
   # Marks
   proc markPos0(iface: BufferInterface) {.jsfunc.} =
@@ -1571,6 +1595,7 @@ jsClassPublicDef(BufferInterface):
       w.swrite(iface.cursory)
     do:
       return
+    inc iface.updateHoverCount
     iface.addPromise(updateHoverFromStream)
 
   proc windowChange(ctx: JSContext; iface: BufferInterface; x, y: int): JSValue
@@ -1614,7 +1639,7 @@ jsClassPublicDef(BufferInterface):
       y2: y2
     )
     if highlight == nil:
-      return JS_ThrowOutOfMemory(ctx)
+      return JS_EXCEPTION
     iface.highlights.add(highlight)
     iface.queueDraw()
     return JS_UNDEFINED
