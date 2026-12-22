@@ -159,20 +159,6 @@ type
     nfrReject = (2, "FILTER_REJECT")
     nfrSkip = (3, "FILTER_SKIP")
 
-  NodeFilterNode = enum
-    SHOW_ELEMENT = 0
-    SHOW_ATTRIBUTE = 1
-    SHOW_TEXT = 2
-    SHOW_CDATA_SECTION = 3
-    SHOW_ENTITY_REFERENCE = 4
-    SHOW_ENTITY = 5
-    SHOW_PROCESSING_INSTRUCTION = 6
-    SHOW_COMMENT = 7
-    SHOW_DOCUMENT = 8
-    SHOW_DOCUMENT_TYPE = 9
-    SHOW_DOCUMENT_FRAGMENT = 10
-    SHOW_NOTATION = 11
-
   ParseSheetEnv = ref object
     sheet: CSSStylesheet
     sheets: seq[LoadSheetResult]
@@ -1464,13 +1450,12 @@ proc find(this: CustomElementRegistry; ctx: JSContext; ctor: JSCallback):
   return nil
 
 proc tryGetStrSeq(ctx: JSContext; ctor: JSCallback; name: JSStrRef;
-    res: var seq[CAtom]): Opt[void] =
-  let val = JS_GetProperty(ctx, ctor.value, ctx.getAtom(name))
-  if JS_IsException(val.vc):
-    return err()
+    res: var seq[CAtom]): JSCode =
+  let val = ?trace(JS_GetProperty(ctx, ctor.value, ctx.getAtom(name)))
   if not JS_IsUndefined(val.vc):
-    ?ctx.fromJSFree(val, res)
-  ok()
+    ctx.fromJS(val.vc, res)
+  else:
+    fjOk
 
 proc tryGetCallback(ctx: JSContext; proto: JSValueConst; t: CECallbackType;
     callbacks: var CECallbackMap): Opt[void] =
@@ -1788,10 +1773,8 @@ proc mutationJob(ctx: JSContext; argc: cint; argv: JSValueConstArray):
     if records.len > 0:
       let records = ?trace(ctx.toJS(records))
       let this = trace(ctx.toJS(observer)) # cannot fail
-      #TODO invoke (with all the ceremony that entails)
-      let inScript = rt.getOpaque().inScript
-      discard ?trace(ctx.call(observer.callback, this.vc, records.vc, this.vc))
-      rt.cleanUpCallback(inScript)
+      discard ?trace(ctx.invokeCallback(observer.callback, this.vc, records.vc,
+        this.vc))
   return JS_UNDEFINED
 
 proc queueMutationJob(ctx: JSContext) =
@@ -4478,15 +4461,15 @@ proc filter(ctx: JSContext; this: NodeIteratorLike; node: Node): Opt[uint32] =
     return ok(uint32(nfrAccept))
   let node = ?trace(ctx.toJS(node))
   this.active = true
-  let val = ctx.callUserObject(JSObject(this.filter), jstAcceptNode,
-    JS_UNDEFINED.vc, node.vc)
+  let val = trace(ctx.callUserObject(JSObject(this.filter), jstAcceptNode,
+    JS_UNDEFINED.vc, node.vc))
   if JS_IsException(val.vc):
     this.active = false
     return err()
   var res: uint32
-  let status = ctx.fromJSFree(val, res)
+  let status = ctx.fromJS(val.vc, res)
   this.active = false
-  if status.isErr:
+  if status == fjErr:
     return err()
   ok(res)
 
@@ -7253,15 +7236,13 @@ proc hyperlinkSet(ctx: JSContext; this, val: JSValueConst; magic: cint): JSValue
     element.setAttr(ctx, satHref, s)
     return JS_UNDEFINED
   if url := element.reinitURL():
-    let href = ctx.toJS(url)
-    if JS_IsException(href.vc):
-      return JS_EXCEPTION
+    let href = ?trace(ctx.toJS(url))
     let res = JS_SetProperty(ctx, href.vc, ctx.getAtom(magic),
       JS_DupValue(ctx, val))
     if res < 0:
       return JS_EXCEPTION
     var ds: DOMString
-    ?ctx.fromJSFree(href, ds)
+    ?ctx.fromJS(href.vc, ds)
     element.setAttr(ctx, satHref, ds)
   return JS_UNDEFINED
 
@@ -7326,14 +7307,10 @@ proc onFinishToBlob(response: Response; opaque: RootRef; success: bool) =
   if JS_IsException(jsBlob.vc):
     return
   let window = this.asNode.document.window
-  #TODO invoke (with all the ceremony that entails)
-  let res = trace(ctx.call(callback, JS_UNDEFINED.vc, jsBlob.vc))
-  let rt = JS_GetRuntime(ctx)
-  let inScript = rt.getOpaque().inScript
+  let res = trace(ctx.invokeCallback(callback, JS_UNDEFINED.vc, jsBlob.vc))
   if JS_IsException(res.vc):
     window.console.error(str("Exception in canvas toBlob:"),
       ctx.getExceptionMsg())
-  rt.cleanUpCallback(inScript)
 
 proc toBlob1(opaque: RootRef; response: Response) =
   let env = ToBlobEnv(opaque)
@@ -8685,6 +8662,25 @@ proc registerElements(ctx: JSContext): Opt[void] =
     ?ctx.reflectAttributes(HTMLDialogElementDef.id, raOpen)
   ok()
 
+let NodeFilterPropertyList {.global.} = [
+  JS_PROP_INT32_DEF("FILTER_ACCEPT", 1, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("FILTER_REJECT", 2, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("FILTER_SKIP", 3, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_ELEMENT", 1, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_ATTRIBUTE", 2, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_TEXT", 4, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_CDATA_SECTION", 8, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_ENTITY_REFERENCE", 0x10, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_ENTITY", 0x20, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_PROCESSING_INSTRUCTION", 0x40, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_COMMENT", 0x80, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_DOCUMENT", 0x100, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_DOCUMENT_TYPE", 0x200, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_DOCUMENT_FRAGMENT", 0x400, JS_PROP_ENUMERABLE),
+  JS_PROP_INT32_DEF("SHOW_NOTATION", 0x800, JS_PROP_ENUMERABLE),
+  JS_PROP_INT64_DEF("SHOW_ALL", 0xFFFFFFFF, JS_PROP_ENUMERABLE),
+]
+
 proc addDOMModule*(ctx: JSContext): JSCode =
   ?ctx.registerClass(NodeDef)
   event.nodeClassID = NodeDef.id
@@ -8721,19 +8717,11 @@ proc addDOMModule*(ctx: JSContext): JSCode =
   if ctxOpaque == nil:
     return ok()
   ?ctx.defineConsts(NodeDef.id, NodeType)
-  for e in DocumentPosition:
-    let n = ctx.toJS(1u32 shl uint32(e))
-    ?ctx.definePropertyE(ctxOpaque.ctors[int(NodeDef.id)], e.toStr(), n)
+  ?ctx.defineConsts(NodeDef.id, DocumentPosition, shift = true)
   ?ctx.definePropertyCW(ctxOpaque.global, "HTMLDocument",
     ctxOpaque.ctors[int(DocumentDef.id)].toJSValue())
   let nodeFilter = ?ctx.newObject()
-  for e in NodeFilterNode:
-    let n = ctx.toJS(1u32 shl uint32(e))
-    ?ctx.definePropertyE(nodeFilter, e.toStr(), n)
-  for e in NodeFilterResult:
-    let n = ctx.toJS(uint32(e))
-    ?ctx.definePropertyE(nodeFilter, e.toStr(), n)
-  ?ctx.definePropertyE(nodeFilter, str("SHOW_ALL"), ctx.toJS(0xFFFFFFFFu32))
+  ?ctx.setPropertyFunctionList(nodeFilter, NodeFilterPropertyList)
   ctx.definePropertyCW(ctxOpaque.global, "NodeFilter", nodeFilter.toJSValue())
 
 {.pop.} # raises: []

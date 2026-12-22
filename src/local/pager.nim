@@ -103,7 +103,6 @@ type
     alertState: PagerAlertState
     # current number prefix (when vi-numeric-prefix is true)
     precnum: int32
-    arg0: int32
     consoleCacheId: int
     consoleFile: Str
     alerts: seq[Str]
@@ -419,7 +418,6 @@ proc cleanup(pager: Pager) =
 
 proc runJSJobs(pager: Pager; ctx: JSContext): Opt[void] =
   let rt = JS_GetRuntime(ctx)
-  rt.runMicrotasks() #TODO handle after invoking callbacks instead?
   while (let task = rt.popTask(); task != nil):
     if task.cb(task.ctx, task.env).isErr:
       #TODO not convinced that this is actually needed
@@ -448,12 +446,10 @@ proc evalAction(pager: Pager; ctx: JSContext; arg0: int32;
   if JS_IsFunction(ctx, val):
     let fun = traceCallback(val.toJSValue())
     pager.term.catchSigint()
-    let inScript = rt.getOpaque().inScript
     val = if arg0 != 0:
-      trace(ctx.call(fun, JS_UNDEFINED.vc, ctx.toJSConst(arg0)))
+      trace(ctx.invokeCallback(fun, JS_UNDEFINED.vc, ctx.toJSConst(arg0)))
     else: # no precnum
-      trace(ctx.call(fun, JS_UNDEFINED.vc))
-    rt.cleanUpCallback(inScript)
+      trace(ctx.invokeCallback(fun, JS_UNDEFINED.vc))
     pager.term.respectSigint()
   val.toJSValue()
 
@@ -483,7 +479,8 @@ proc handleKeyEnd(pager: Pager; ctx: JSContext; e: InputEvent): JSCode =
     return fjOk
   pager.term.catchSigint()
   let this = trace(ctx.toJS(pager))
-  let res = trace(ctx.call(pager.handleInput, this.vc, arg0.vc, arg1.vc))
+  let res = trace(ctx.invokeCallback(pager.handleInput, this.vc, arg0.vc,
+    arg1.vc))
   pager.term.respectSigint()
   if JS_IsException(res):
     if pager.exitCode != -1: # quit() called
@@ -518,8 +515,11 @@ proc runInit(pager: Pager; ctx: JSContext; proto: JSObject;
   let pages = ?trace(ctx.newArrayFrom(pages))
   let contentType = ?trace(ctx.toJS(contentType))
   let charset = ?trace(ctx.toJS(charset))
+  let rt = JS_GetRuntime(ctx)
+  let inScript = rt.getOpaque().inScript
   discard ?trace(ctx.invoke(pager, ctx.getAtom(jstMain), pages.vc,
     contentType.vc, charset.vc, ctx.toJSConst(history), ctx.toJSConst(pipe)))
+  rt.cleanUpScript(inScript)
   ok()
 
 # Note: this function does not work correctly if start < x of last written char
@@ -1111,7 +1111,7 @@ proc windowChange(pager: Pager; ctx: JSContext): Opt[void] =
     pager.queueStatusUpdate()
   let arg0 = ?trace(ctx.toJS(ietWindowChange))
   let this = trace(ctx.toJS(pager))
-  discard ?trace(ctx.call(pager.handleInput, this.vc, arg0.vc))
+  discard ?trace(ctx.invokeCallback(pager.handleInput, this.vc, arg0.vc))
   ok()
 
 # Apply siteconf settings to a request.
@@ -1161,13 +1161,13 @@ proc applySiteconf(pager: Pager; ctx: JSContext; url: URL;
       if JS_IsException(arg0.vc):
         pager.alert(initStrM("Error rewriting URL: ", ctx.getExceptionMsg()))
       else:
-        let ret = ctx.call(sc.fun, JS_UNDEFINED.vc, arg0.vc)
+        let ret = trace(ctx.invokeCallback(sc.fun, JS_UNDEFINED.vc, arg0.vc))
         if not JS_IsException(ret.vc):
           # Warning: we must only print exceptions if the *call* returned one.
           # Conversion may simply error out because the function didn't return a
           # new URL, and that's fine.
           var nu: URL
-          if ctx.fromJSFree(ret, nu).isOk:
+          if ctx.fromJS(ret.vc, nu).isOk:
             tmpUrl = nu
         else:
           let msg = ctx.getExceptionMsg()
@@ -2097,7 +2097,7 @@ proc run*(pager: Pager; ctx: JSContext; pages: openArray[JSValue];
         else:
           let cb = traceCallback(fun)
           let this = trace(ctx.toJS(pager))
-          let res = trace(ctx.call(cb, this.vc))
+          let res = trace(ctx.invokeCallback(cb, this.vc))
           if JS_IsException(res.vc):
             pager.console.writeException(ctx)
     elif pager.exitCode == -1:
@@ -2122,21 +2122,19 @@ proc externIntoImpl(pager: Pager; cmd: cstring; ins: openArray[char]): bool =
   return rv == 0
 
 jsClassDef(Pager):
-  jsget Pager, paste
-  jsget Pager, arg0 # private
+  jsget Pager, paste # private
   jsget Pager, consoleCacheId # private
-  jsget Pager, lastAlert
+  jsget Pager, lastAlert # private
   jsget Pager, lineEdit # private
-  jsget Pager, loaderPid
-  jsget Pager, menu
-  jsget Pager, bufferInit
-  jsget Pager, bufferIface
+  jsget Pager, loaderPid # public
+  jsget Pager, menu # public
+  jsget Pager, bufferInit # private
+  jsget Pager, bufferIface # private
 
-  jsgetset Pager, feedNext
+  jsgetset Pager, feedNext # private
   jsgetset Pager, alertState # private
-  jsgetset Pager, precnum # private
-  jsgetset Pager, consoleInit
-  jsgetset Pager, numload
+  jsgetset Pager, consoleInit # private
+  jsgetset Pager, numload # private
 
   proc mark(rt: JSRuntime; pager: Pager; markFunc: JS_MarkFunc) {.jsmark.} =
     if pager.term != nil:
@@ -2209,11 +2207,12 @@ jsClassDef(Pager):
     if not map.advance(pager.inputBuffer.toOpenArray()):
       if map.keyLast != 0:
         return JS_UNDEFINED
-      if JS_IsUndefined(map.defaultAction):
-        pager.inputBuffer.setLen(0)
-        return JS_UNDEFINED
-      let res = pager.evalAction(ctx, arg0, map.defaultAction)
+      let res = if not JS_IsUndefined(map.defaultAction):
+        pager.evalAction(ctx, arg0, map.defaultAction)
+      else:
+        JS_UNDEFINED
       pager.inputBuffer.setLen(0)
+      pager.precnum = 0
       return res
     # note: this may replace val inside the ActionMap
     let res = pager.evalAction(ctx, arg0, map.mgetValue())
@@ -2221,6 +2220,7 @@ jsClassDef(Pager):
     pager.feedNext = false
     if map.keyLast == 0:
       pager.inputBuffer.setLen(0)
+      pager.precnum = 0
     return res
 
   # private
@@ -2263,7 +2263,8 @@ jsClassDef(Pager):
   const MaxPrecNum = 100000000
 
   # private
-  proc updateNumericPrefix(pager: Pager): bool {.jsfunc.} =
+  proc updateNumericPrefix(pager: Pager): int32 {.jsfunc.} =
+    var res = 0'i32
     if pager.config{"viNumericPrefix"} and pager.precnum >= 0:
       let c = pager.inputBuffer[0]
       if pager.precnum != 0 and c == '0' or c in '1'..'9':
@@ -2271,10 +2272,10 @@ jsClassDef(Pager):
           pager.precnum *= 10
           pager.precnum += int32(c) - int32('0')
         pager.inputBuffer.setLen(0)
-        return true
-      pager.arg0 = max(pager.precnum, 0)
+        return -1
+      res = pager.precnum
       pager.precnum = -1
-    false
+    res
 
   # private
   proc runStartupScript(ctx: JSContext; pager: Pager): JSValue {.jsfunc.} =
@@ -2360,8 +2361,8 @@ jsClassDef(Pager):
       pager.paste = paste
       if pager.lineEdit != nil:
         pager.lineEdit.redraw = true
-      discard ?trace(ctx.call(move(pager.askPromise), JS_UNDEFINED.vc,
-        text.vc))
+      discard ?trace(ctx.invokeCallback(move(pager.askPromise),
+        JS_UNDEFINED.vc, text.vc))
       return JS_TRUE
     return JS_FALSE
 
@@ -2479,7 +2480,7 @@ jsClassDef(Pager):
     for rule in pager.config.omnirule:
       if rule.regex.match(s.toOpenArray()):
         pager.lineHist[lmLocation].addInput(s)
-        return ctx.call(rule.fun, JS_UNDEFINED.vc, arg0)
+        return ctx.invokeCallback(rule.fun, JS_UNDEFINED.vc, arg0)
     return JS_DupValue(ctx, arg0)
 
   # private
@@ -2498,7 +2499,7 @@ jsClassDef(Pager):
   # private
   proc showConsole(pager: Pager; ctx: JSContext) =
     let this = trace(ctx.toJS(pager))
-    let res = trace(ctx.call(pager[].showConsole, this.vc))
+    let res = trace(ctx.invokeCallback(pager[].showConsole, this.vc))
     if JS_IsException(res):
       pager.console.writeException(ctx)
 
