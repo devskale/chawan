@@ -4,7 +4,7 @@
 
 Chawan supports configuration of various options like keybindings, user
 stylesheets, site preferences, etc.  The configuration format is similar to
-toml, with the following exceptions:
+[toml](https://toml.io/en/v1.1.0), with the following exceptions:
 
 * Regular tables (`[table]`) and inline tables (`table = {}`) have different
   semantics.  The first is additive, meaning default values are not removed.
@@ -357,7 +357,7 @@ cgi-dir = ["\$CHA_DIR/cgi-bin", "\$CHA_LIBEXEC_DIR/cgi-bin"]
 : Search path for local CGI scripts.  See [**cha-cgi**](cgi.md)(5) for
   details.
 
-urimethodmap = ["\$CHA_DIR/urimethodmap", "~/.urimethodmap", "/etc/urimethodmap"]
+urimethodmap = ["\$CHA_DIR/urimethodmap", "~/.urimethodmap"]
 : **array of paths**
 
 : Search path for urimethodmap files.  This format is deprecated;
