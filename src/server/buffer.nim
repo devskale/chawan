@@ -56,16 +56,17 @@ import utils/twtstr
 
 type
   InputData {.final.} = ref object of MapData
+    cacheId: int
 
   PagerHandle {.final.} = ref object of MapData
     tasks: array[BufferCommand, int]
     reportedLoad: LoadResult
     onReshapeImmediately: bool
     stopped: bool
-    prevHover: Element
+    prevHover: JSWeakRef[ElementObj]
     next: PagerHandle
     hoverText: array[HoverType, Str]
-    toggleImagesState: tuple[element: Element; pos: PagePos]
+    toggleImagesState: tuple[element: JSWeakRef[ElementObj]; pos: PagePos]
 
   BufferContext {.final.} = ref object of RootObj
     firstBufferRead: bool
@@ -78,7 +79,6 @@ type
     bgcolor: CellColor
     attrs: WindowAttributes
     bytesRead: uint64
-    cacheId: int
     charsetStack: seq[Charset]
     config: BufferConfig
     ctx: TextDecoderContext
@@ -89,9 +89,7 @@ type
     lines: FlexibleGrid
     loader: FileLoader
     navigateUrl: URL # stored when JS tries to navigate
-    outputId: int
     clickResult: ClickResult
-    rootBox: BlockBox
     window: Window
     luctx: LUContext
     nhints: int
@@ -524,10 +522,13 @@ proc maybeReshape(bc: BufferContext; suppressFouc = false) =
     # lost all elements (e.g. document.documentElement.remove() called)
     bc.lines.setLen(0)
   else:
-    let (stack, fixedHead) = rootElement.buildTree(bc.rootBox,
+    let oldRoot = move(bc.window.rootBox)
+    #TODO sink oldRoot
+    let (stack, fixedHead) = rootElement.buildTree(BlockBox(oldRoot),
       bc.config.markLinks, bc.nhints, bc.linkHintChars)
-    bc.rootBox = BlockBox(stack.box)
-    bc.rootBox.layout(bc.attrs, fixedHead, bc.luctx)
+    let rootBox = BlockBox(stack.box)
+    bc.window.rootBox = rootBox
+    rootBox.layout(bc.attrs, fixedHead, bc.luctx)
     bc.lines.render(bc.bgcolor, stack, bc.attrs, bc.images)
   # We don't want a FOUC on automatic reshape, but we still want to allow
   # the user to override this and interact with the page (useful if e.g. a
@@ -627,7 +628,7 @@ proc updateHover(bc: BufferContext; handle: PagerHandle;
   let thisNode = bc.getCursorElement(cursorx, cursory)
   var hover = newSeq[tuple[t: HoverType, s: Str]]()
   var repaint = false
-  let prevHover = handle.prevHover
+  let prevHover = handle.prevHover[]
   if thisNode != prevHover:
     var oldHover = newSeq[Element]()
     for element in prevHover.branchElems:
@@ -651,11 +652,11 @@ proc updateHover(bc: BufferContext; handle: PagerHandle;
       repaint = true
   if repaint:
     bc.maybeReshape()
-  handle.prevHover = thisNode
+  handle.prevHover = thisNode.toWeakNil()
   move(hover)
 
 proc rewind(bc: BufferContext; data: InputData; offset: uint64): bool =
-  let url = parseURL0(initStrM("cache:", bc.cacheId, '?', offset))
+  let url = parseURL0(initStrM("cache:", data.cacheId, '?', offset))
   let response = bc.loader.doRequest(bc.window.realm.newRequest(url))
   if response.stream == nil:
     return false
@@ -722,9 +723,8 @@ proc finishLoad(bc: BufferContext; data: InputData) =
   bc.htmlParser.finish()
   bc.document.readyState = rsInteractive
   bc.loader.unregister(data)
-  bc.loader.removeCachedItem(bc.cacheId)
-  bc.cacheId = -1
-  bc.outputId = -1
+  bc.loader.removeCachedItem(data.cacheId)
+  data.cacheId = -1
   data.stream.sclose()
 
 proc saveCursorPos(bc: BufferContext; x, y: int):
@@ -804,7 +804,7 @@ proc imageLoaded(bc: RootRef) {.exportc: "cha_$1".} =
         bc.window.remoteImageNum)
     if handle.hasTask(bcToggleImages):
       let state = move(handle.toggleImagesState)
-      let pos = bc.restoreCursorPos(state.element, state.pos)
+      let pos = bc.restoreCursorPos(state.element[], state.pos)
       handle.resolveTask(bcToggleImages, pos)
   if bc.window.loadedImageNum == bc.window.remoteImageNum:
     if bc.state == bsLoadingImages:
@@ -917,7 +917,7 @@ proc forceReshape(bc: BufferContext; handle: PagerHandle) {.proxy.} =
     let root = bc.document.asParentNode.firstElementChild
     if root != nil:
       root.invalidate()
-  bc.rootBox = nil
+  bc.window.rootBox = nil
   if bc.document != nil:
     bc.document.invalid = true
   bc.maybeReshape()
@@ -939,9 +939,9 @@ proc cancel(bc: BufferContext; handle: PagerHandle) {.proxy.} =
     bc.loader.unregister(it)
     it.stream.sclose()
     if it of InputData:
-      bc.loader.removeCachedItem(bc.cacheId)
-      bc.cacheId = -1
-      bc.outputId = -1
+      let data = InputData(it)
+      bc.loader.removeCachedItem(data.cacheId)
+      data.cacheId = -1
       bc.htmlParser.finish()
   bc.document.readyState = rsInteractive
   bc.state = bsLoaded
@@ -1486,7 +1486,7 @@ proc markURL(bc: BufferContext; handle: PagerHandle) {.proxy.} =
   # Dummy element for the fragment parsing algorithm. We can't just use parent
   # there, because e.g. plaintext would not parse the text correctly.
   let ctx = bc.window.realm
-  let html = bc.document.newHTMLElement(ctx, ttDiv)
+  let html = bc.document.newHTMLElement(ttDiv)
   var stack = @[body]
   while stack.len > 0:
     let element = stack.pop()
@@ -1496,13 +1496,13 @@ proc markURL(bc: BufferContext; handle: PagerHandle) {.proxy.} =
       if (let text = node as Text; text != nil):
         if lastText != nil:
           lastText.data.asStr &= text.data.asStr
-          text.asNode.remove(ctx)
+          text.asNode.remove()
         else:
           texts.add(text)
           lastText = text
       elif (let element = node as HTMLElement; element != nil):
         if element.tagType in {ttNobr, ttWbr}:
-          element.asNode.remove(ctx)
+          element.asNode.remove()
         elif element.tagType notin {ttHead, ttScript, ttStyle, ttA}:
           stack.add(element)
           lastText = Text(nil)
@@ -1524,8 +1524,7 @@ proc markURL(bc: BufferContext; handle: PagerHandle) {.proxy.} =
       if data.len > 0:
         data.addHtmlEscape(text.data.asStr.toOpenArray(j,
           text.data.asStr.high))
-        let replacement = ctx.parseFragment(html.asParentNode,
-          data.toOpenArray())
+        let replacement = parseFragment(html.asParentNode, data.toOpenArray())
         if replacement != nil:
           discard element.asParentNode.replaceChildWith(ctx, text.asNode,
             replacement.asNode)
@@ -1547,13 +1546,13 @@ proc toggleImages(bc: BufferContext; handle: PagerHandle; x, y: int): PagePos
     bc.maybeReshape()
     return bc.restoreCursorPos(element, pos)
   bc.savetask = true
-  handle.toggleImagesState = (element, pos)
+  handle.toggleImagesState = (element.toWeakNil(), pos)
   return (0, 0)
 
 proc findLeaf(box: CSSBox; element: Element): CSSBox =
   for it in box.children:
     if it.element == element or
-        it.element.asNode.parentNode == element and
+        it.element.asNode.hasParent(element.asParentNode) and
         not it.element.isClickable():
       let box = it.findLeaf(it.element)
       if box.computed{"visibility"} == VisibilityVisible and
@@ -1754,8 +1753,6 @@ proc launchBuffer*(rt: JSRuntime; config: sink BufferConfig; url: sink URL;
       loader: loader,
       needsBOMSniff: needsBOMSniff,
       charsetStack: charsetStack,
-      cacheId: cacheId,
-      outputId: -1,
       luctx: LUContext(),
       schemes: schemes
     )

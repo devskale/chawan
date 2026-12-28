@@ -108,29 +108,30 @@ proc matches(element, scope: Element; pc: PseudoClass;
     depends: var DependencyInfo; hasDeps: var bool; host: bool): bool =
   case pc
   of pcFirstChild:
-    let parentNode = element.parentNode
-    return parentNode != nil and parentNode.firstElementChild == element
+    return element.elIndex == 0
   of pcLastChild:
-    let parentNode = element.parentNode
+    let parentNode {.cursor.} = element.asNode.parentNode
     return parentNode != nil and parentNode.lastElementChild == element
   of pcFirstNode: return element.isFirstVisualNode()
   of pcLastNode: return element.isLastVisualNode()
   of pcEmpty: return element.isVisuallyEmpty()
   of pcScope: return element == scope
   of pcOnlyChild:
-    let parentNode = element.parentNode
+    let parentNode {.cursor.} = element.asNode.parentNode
     return parentNode != nil and parentNode.firstElementChild == element and
       parentNode.lastElementChild == element
   of pcFirstOfType:
     if element.elIndex == 0:
       return true # fast path
-    return element.parentNode != nil and
-      element.parentNode.findFirstChildOf(element.localName,
-        element.namespaceURI) == element
+    let parentNode {.cursor.} = element.asNode.parentNode
+    return parentNode != nil and
+      parentNode.findFirstChildOf(element.localName, element.namespaceURI) ==
+        element
   of pcLastOfType:
-    return element.parentNode != nil and
-      element.parentNode.findLastChildOf(element.localName,
-        element.namespaceURI) == element
+    let parentNode {.cursor.} = element.asNode.parentNode
+    return parentNode != nil and
+      parentNode.findLastChildOf(element.localName, element.namespaceURI) ==
+        element
   of pcHover:
     hasDeps = true
     depends.add(element, dtHover)
@@ -179,7 +180,7 @@ proc matchesLang(element: Element; lang: Str): bool =
 
 proc matchesNthChild(element, scope: Element; nthChild: CSSNthChild;
     depends: var DependencyInfo; ohasDeps: var bool): bool =
-  let parentNode = element.parentNode
+  let parentNode {.cursor.} = element.asNode.parentNode
   if parentNode == nil:
     return false
   let A = nthChild.anb.A # step
@@ -210,13 +211,13 @@ proc matchesNthChild(element, scope: Element; nthChild: CSSNthChild;
 
 proc matchesNthLastChild(element, scope: Element; nthChild: CSSNthChild;
     depends: var DependencyInfo; ohasDeps: var bool): bool =
-  let parentNode = element.parentNode
+  let parentNode {.cursor.} = element.asNode.parentNode
   if parentNode == nil:
     return false
   let A = nthChild.anb.A # step
   let B = nthChild.anb.B # start
   if nthChild.ofsels.len == 0:
-    let last = element.parentNode.lastElementChild
+    let last = parentNode.lastElementChild
     let i = int64(last.elIndex + 1 - element.elIndex)
     if A == 0:
       return i == B
@@ -288,7 +289,7 @@ proc matches(element, scope: Element; sels: CompoundSelector;
 
 proc matches(element, scope: Element; cxsel: ComplexSelector;
     depends: var DependencyInfo; ohasDeps: var bool): bool =
-  var e = element
+  var e {.cursor.} = element
   var pmatch = true
   var mdepends = DependencyInfo.default
   for csel in cxsel.ritems:
@@ -299,11 +300,12 @@ proc matches(element, scope: Element; cxsel: ComplexSelector;
       match = e.matches(scope, csel, mdepends, hasDeps)
     of ctDescendant:
       while true:
-        let e2 = e.asNode.parentElement
+        let e2 {.cursor.} = e.asNode.parentNode as Element
         if e2 == nil:
-          if e.parentNode of ShadowRoot:
-            match = ShadowRoot(e.parentNode).host
-              .matches(scope, csel, mdepends, hasDeps, host = true)
+          let shadow {.cursor.} = e.asNode.parentNode as ShadowRoot
+          if shadow != nil:
+            match = shadow.host.matches(scope, csel, mdepends, hasDeps,
+              host = true)
         e = e2
         if e == nil:
           break
@@ -311,12 +313,13 @@ proc matches(element, scope: Element; cxsel: ComplexSelector;
           match = true
           break
     of ctChild:
-      if (let e2 = e.asNode.parentElement; e2 != nil):
+      if (let e2 {.cursor.} = e.asNode.parentNode as Element; e2 != nil):
         e = e2
         match = e != nil and e.matches(scope, csel, mdepends, hasDeps)
-      elif e.parentNode of ShadowRoot:
-        match = ShadowRoot(e.parentNode).host
-          .matches(scope, csel, mdepends, hasDeps, host = true)
+      elif (let shadow {.cursor.} = e.asNode.parentNode as ShadowRoot;
+          shadow != nil):
+        match = shadow.host.matches(scope, csel, mdepends, hasDeps,
+          host = true)
         e = Element(nil)
     of ctNextSibling:
       e = e.previousElementSibling

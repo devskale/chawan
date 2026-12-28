@@ -277,12 +277,16 @@ type
   #
   # On the other hand, if internalFirst is a shadow root, then its parent
   # is nil in all cases.
+  #
+  # GC: we can store the prev and parent pointers as weak references
+  # because a) the parent is kept alive by the root reference, b) the
+  # previous sibling is kept alive by the parent.
   Node* = JSRef[NodeObj]
 
   NodeNil = JSNullRef[NodeObj]
 
   NodeObj = object of EventTargetObj
-    parentNode*: ParentNode #TODO could be weak, not sure if it's worth it
+    internalParent: JSWeakRef[ParentNodeObj] # weak ref to parentNode
     internalNext: Node # either nextSibling, rootNode or ownerDocument
     internalPrev: JSWeakRef[NodeObj] # either previousSibling or
                                      # parentNode.lastChild
@@ -614,12 +618,11 @@ proc newDocumentType*(document: Document; name, publicId, systemId: sink Str):
 proc createDocumentFragment(document: Document): DocumentFragment
 proc newProcessingInstruction(document: Document; target, data: DOMString):
   ProcessingInstruction
-proc newElement*(document: Document; ctx: JSContext; localName: CAtom;
+proc newElement*(document: Document; localName: CAtom;
   namespace = satNamespaceHTML): Element
-proc newElement(document: Document; ctx: JSContext;
+proc newElement(document: Document;
   localName, namespaceURI, tagName: sink CAtom): Element
-proc newHTMLElement*(document: Document; ctx: JSContext; tagType: TagType):
-  HTMLElement
+proc newHTMLElement*(document: Document; tagType: TagType): HTMLElement
 proc newHTMLCollection(root: Node; name: CollectionName): HTMLCollection
 proc newNodeList(realm: JSContext; nodes: varargs[Node]): NodeList
 proc newNodeList(root: Node; name: CollectionName): NodeList
@@ -631,7 +634,6 @@ proc lastChildSlow(node: Node): Node
 proc nextDescendant(node, start: Node; skip = false): Node
 proc nextDescendantShadow(node, start: Node; skip = false): Node
 proc parentElement*(node: Node): Element
-proc parentNodeHost(node: Node): Node
 proc previousSibling*(node: Node): Node
 proc precedes(this, other: Node): bool
 proc rootNode*(node: Node): Node
@@ -645,7 +647,6 @@ proc insert*(parent: ParentNode; ctx: JSContext; node, before: Node;
   suppressObservers = false)
 proc replaceAll*(parent: ParentNode; ctx: JSContext; s: sink DOMString)
 proc firstChild(parent: ParentNode): lent Node
-proc firstChildShadow(parent: ParentNode): lent Node
 proc nextSibling(node: Node): lent Node
 proc previousElementSiblingImpl(this: Node): Element
 proc setFirstChild(node: ParentNode; child: Node)
@@ -655,11 +656,11 @@ proc addElementId(this: RootNode; element: Element)
 proc removeElementId(this: RootNode; element: Element)
 proc getSlot(this: RootNode; node: Node): HTMLSlotElement
 
-proc setData(ctx: JSContext; this: CharacterData; data: sink DOMStringEmpty)
+proc setData(this: CharacterData; data: sink DOMStringEmpty)
 
 proc addLiveCollection(document: Document; collection: CollectionLike)
 proc removeLiveCollection(document: Document; collection: CollectionLike)
-proc adopt(document: Document; node: Node; ctx: JSContext)
+proc adopt(document: Document; node: Node)
 proc applyStyleDependencies*(root: RootNode; element: Element;
   depends: DependencyInfo)
 proc baseURL*(document: Document): URL
@@ -699,7 +700,7 @@ proc getComputedStyle*(element: Element; pseudo: PseudoElement): CSSValues
 proc hasClass*(element: Element; class: CAtom): bool
 proc insertionSteps(element: Element; ctx: JSContext;
   postConnectionNodes: var seq[Element])
-proc movingSteps(element: Element; isSubtreeRoot: bool; oldParent: ParentNode)
+proc movingSteps(element: Element; isSubtreeRoot: bool; oldRootNode: RootNode)
 proc invalidate*(element: Element)
 proc invalidate*(element: Element; dep: DependencyType)
 proc nextDisplayedElement(element: Element): Element
@@ -727,7 +728,7 @@ proc toBlob(ctx: JSContext; this: HTMLCanvasElement; callback: JSCallback;
 proc getImageRect(this: HTMLImageElement): tuple[w, h: float64]
 proc isDisabled(link: HTMLLinkElement): bool
 proc execute*(element: HTMLScriptElement)
-proc prepare*(element: HTMLScriptElement; ctx: JSContext)
+proc prepare*(element: HTMLScriptElement)
 proc fetchDescendantsAndLink(element: HTMLScriptElement; script: Script;
   destination: RequestDestination; onComplete: OnCompleteProc)
 proc fetchSingleModule(element: HTMLScriptElement; ctx: JSContext; url: URL;
@@ -784,8 +785,8 @@ proc getClassID*(t: typedesc[Text]): JSClassID
 # Forward declaration hacks
 proc matchesList(element, scope: Element; cxsels: SelectorList): bool {.
   importc: "cha_$1".}
-proc parseHTMLFragment(ctx: JSContext; element: Element; s: openArray[char]):
-  seq[Node] {.importc: "cha_$1".}
+proc parseHTMLFragment(element: Element; s: openArray[char]): seq[Node]
+  {.importc: "cha_$1".}
 proc parseDocumentWriteChunk(wrapper: RootRef) {.importc: "cha_$1".}
 proc applyStyle(element: Element; window: Window) {.importc: "cha_$1".}
 proc getClientRects(element: Element; firstOnly, blockOnly: bool): seq[DOMRect]
@@ -849,6 +850,9 @@ template document*(window: Window): Document =
 template `document=`*(window: Window; document: Document) =
   window.internalDocument = document.asEventTarget
 
+template parentNode*(node: Node): ParentNode =
+  node.internalParent[]
+
 # Iterators
 iterator childList*(node: ParentNode): Node {.inline.} =
   var it = node.firstChild
@@ -856,7 +860,7 @@ iterator childList*(node: ParentNode): Node {.inline.} =
     while true:
       yield it
       it = it.internalNext
-      if it.parentNode != node:
+      if not it.internalParent.fastEq(node):
         break # root node (stored next pointer of as last child)
 
 iterator safeChildList*(node: ParentNode): Node {.inline.} =
@@ -866,19 +870,19 @@ iterator safeChildList*(node: ParentNode): Node {.inline.} =
     yield node
     node = next
 
-# either the shadow root, or our child list
+# child list of the shadow root (if any) or of node otherwise
 iterator shadowChildList*(node: ParentNode): Node {.inline.} =
   var node = node
-  var it = node.firstChildShadow
+  var it = node.internalFirst
   if it != nil:
-    if it.parentNode == nil: # shadow root
+    if it.internalParent.fastEq(nil): # shadow root
       node = it as ParentNode
-      it = node.firstChildShadow
+      it = node.internalFirst
     if it != nil:
       while true:
         yield it
         it = it.internalNext
-        if it.parentNode != node:
+        if not it.internalParent.fastEq(node):
           break # root node (stored next pointer of as last child)
 
 iterator rchildList*(node: ParentNode): Node {.inline.} =
@@ -907,7 +911,7 @@ iterator subsequentSiblings(node: Node): Node {.inline.} =
   var it = node.internalNext
   if it != nil:
     let parent = node.parentNode
-    while it.parentNode == parent:
+    while it.internalParent.fastEq(parent):
       yield it
       it = it.internalNext
 
@@ -935,10 +939,18 @@ iterator branch(node: Node): Node {.inline.} =
     node = node.parentNode.asNode
 
 iterator branchHost(node: Node): Node {.inline.} =
-  var node = node.parentNodeHost
-  while node != nil:
+  # node must not be nil
+  var node = node
+  while true:
+    if not node.internalParent.fastEq(nil):
+      node = node.parentNode.asNode
+    elif (let fragment = node as DocumentFragment; fragment != nil):
+      node = fragment.host.asNode
+      if node == nil:
+        break
+    else:
+      break
     yield node
-    node = node.parentNodeHost
 
 iterator branchElems*(element: Element): Element {.inline.} =
   var element = element
@@ -1591,8 +1603,9 @@ proc document*(node: Node): Document =
   # Return the owner document, or node itself if it is a document.
   var node = (ptr NodeObj)(node) # skip some refcounts
   while true:
-    if node.parentNode != nil:
-      node = (ptr NodeObj)(node.parentNode.lastChild.internalNext)
+    let parent {.cursor.} = node.internalParent[]
+    if parent != nil:
+      node = (ptr NodeObj)(parent.lastChild.internalNext)
     if Node(node) of Document:
       break
     if not (Node(node) of ShadowRoot):
@@ -1600,60 +1613,54 @@ proc document*(node: Node): Document =
     node = (ptr NodeObj)(ShadowRoot(node).host)
   cast[Document](node)
 
-proc parentNodeShadow(node: Node): lent Node =
-  if node.parentNode == nil:
-    let shadow = node as ShadowRoot
-    if shadow != nil:
-      return shadow.host.asNode
-  return node.parentNode.asNode
+# The DOM tree is guaranteed to keep the parent alive, so comparing it
+# with fastEq is sound.
+proc hasSameParentAs(a, b: Node): bool =
+  a.internalParent.fastEq(b.internalParent)
 
-proc parentNodeHost(node: Node): Node =
-  let parent = node.parentNode
-  if parent == nil:
-    let shadow = node as DocumentFragment
-    if shadow != nil:
-      return shadow.host.asNode
-  return parent.asNode
+proc hasParent*(node: Node; parent: ParentNode): bool {.inline.} =
+  node.internalParent.fastEq(parent)
 
-proc nextSiblingShadow(node: Node): lent Node =
-  let next = node.internalNext
-  if next == nil:
-    # node is a Document.
-    return node.internalNext
-  if node.parentNode != nil and next.parentNode != node.parentNode:
-    # next is the root, return nil.
-    let hack {.global.} = Node(nil)
-    return hack
-  return node.internalNext
+proc hasParentAsNode(node, parent: Node): bool =
+  node.internalParent.fastEq(cast[ParentNode](parent))
+
+proc hasParent(node: Node): bool =
+  not node.internalParent.fastEq(nil)
 
 # Return the next descendant if it isn't `start', and nil otherwise.
 # When `skip' is true, skip children of `node'.
 # Note: `start' must be either an ancestor of `node', `node` itself, or nil.
 proc nextDescendant(node, start: Node; skip = false): Node =
-  if not skip and (let parent = node as ParentNode; parent != nil):
-    let first = parent.firstChild
+  if not skip and (let node {.cursor.} = node as ParentNode; node != nil):
+    let first {.cursor.} = node.firstChild
     if first != nil:
       return first
   # climb up until we find a non-last leaf (this might be node itself)
-  var it = node
+  var it {.cursor.} = node
   while it != start:
-    if it.internalNext != nil and it.internalNext.parentNode == it.parentNode:
-      return it.internalNext
+    let next {.cursor.} = it.internalNext
+    if next != nil and next.hasSameParentAs(it):
+      return next
     it = it.parentNode.asNode
   # done
   Node(nil)
 
 proc nextDescendantShadow(node, start: Node; skip = false): Node =
-  if not skip and (let node = node as ParentNode; node != nil):
-    if node.firstChildShadow != nil:
-      return node.firstChildShadow
+  if not skip and (let node {.cursor.} = node as ParentNode; node != nil):
+    if node.internalFirst != nil:
+      return node.internalFirst
   # climb up until we find a non-last leaf (this might be node itself)
-  var node = node
+  var node {.cursor.} = node
   while node != start:
-    let next = node.nextSiblingShadow
-    if next != nil:
+    let next {.cursor.} = node.internalNext
+    # if node is a shadow root, then it has no parent; check the next node
+    if next != nil and (not node.hasParent() or next.hasSameParentAs(node)):
       return next
-    node = node.parentNodeShadow
+    if not node.hasParent() and
+        (let shadow {.cursor.} = node as ShadowRoot; shadow != nil):
+      node = shadow.host.asNode
+    else:
+      node = node.parentNode.asNode
   # done
   Node(nil)
 
@@ -1717,6 +1724,7 @@ proc rootNodeComposed(node: Node): Node =
   node
 
 proc isInclusiveAncestorHost(a, b: Node): bool =
+  # b must not be nil
   for it in b.branchHost:
     if it == a:
       return true
@@ -1782,10 +1790,11 @@ proc queueMutationJob(ctx: JSContext) =
   if not rtOpaque.mutationJobQueued and ctx.enqueueJob(mutationJob) == fjOk:
     rtOpaque.mutationJobQueued = true
 
-proc queueMutationRecord(target: Node; ctx: JSContext; t: MutationRecordType;
+proc queueMutationRecord(target: Node; t: MutationRecordType;
     name, namespace: CAtom; oldValue: StrNil; added, removed: openArray[Node];
     previousSibling, nextSibling: Node) =
-  if ctx.getOpaque() == nil:
+  let realm = target.realm
+  if realm.getOpaque() == nil:
     return # no scripting
   var observers: seq[ObserverItem] = @[]
   #TODO can we do this without actually traversing ancestors somehow?
@@ -1814,7 +1823,6 @@ proc queueMutationRecord(target: Node; ctx: JSContext; t: MutationRecordType;
         observers.add(ObserverItem(observer: el.observer, oldValue: oldValue))
       elif oldValue:
         observers[i].oldValue = true
-  let realm = target.realm
   for it in observers:
     let addedNodes = realm.newNodeList(added)
     let removedNodes = realm.newNodeList(removed)
@@ -1822,11 +1830,11 @@ proc queueMutationRecord(target: Node; ctx: JSContext; t: MutationRecordType;
       addedNodes.asRootRef, removedNodes.asRootRef,
       previousSibling.asEventTarget, nextSibling.asEventTarget)
     pendingObservers.add(it.observer)
-  ctx.queueMutationJob()
+  realm.queueMutationJob()
 
-proc queueTreeMutationRecord(parent: ParentNode; ctx: JSContext;
+proc queueTreeMutationRecord(parent: ParentNode;
     added, removed: openArray[Node]; previousSibling, nextSibling: Node) =
-  parent.asNode.queueMutationRecord(ctx, mrtChildList, CAtomNull,
+  parent.asNode.queueMutationRecord(mrtChildList, CAtomNull,
     CAtomNull, str(nil), added, removed, previousSibling, nextSibling)
 
 type PreInsertExclude = enum
@@ -1859,7 +1867,7 @@ proc checkPreInsertValidity(parent: ParentNode; node, before: Node;
     excl: PreInsertExclude): Result[ParentNode, cstring] =
   if node.isInclusiveAncestorHost(parent.asNode):
     return err("node is an ancestor of parent")
-  if before != nil and before.parentNode != parent:
+  if before != nil and not before.hasParent(parent):
     return err(nil)
   if not node.isValidChild():
     return err("node is not a valid child")
@@ -1908,7 +1916,7 @@ proc removeNodeInternal(node: Node; parent: ParentNode;
   if parent.firstChild == node:
     # note: we can test parentNode against nil because we are not in
     # insertion steps
-    if next != nil and next.parentNode != nil:
+    if next != nil and next.hasParent():
       # first child removed; link new first child to last child, and then
       # shadow to new first child
       next.internalPrev = move(prev)
@@ -1918,7 +1926,7 @@ proc removeNodeInternal(node: Node; parent: ParentNode;
       prev = JSWeakRef[NodeObj].default
       parent.setFirstChild(Node(nil))
   else:
-    if next != nil and next.parentNode != nil:
+    if next != nil and next.hasParent():
       # non-first, non-last child removed; link nextSibling to
       # previousSibling
       next.internalPrev = prev
@@ -1929,7 +1937,7 @@ proc removeNodeInternal(node: Node; parent: ParentNode;
     # either way, prev must link to next
     prev[].internalNext = next
   node.internalNext = document.asNode
-  node.parentNode = ParentNode(nil)
+  node.internalParent = weakNil(ParentNode)
   let nodeAsElement = node as Element
   let parentAsElement = parent as Element
   if parentAsElement != nil:
@@ -1949,14 +1957,13 @@ proc removeNodeInternal(node: Node; parent: ParentNode;
       #TODO signal slot change if parent is slot without assigned nodes
       discard shadow
   if nodeAsElement != nil:
-    if parentAsElement != nil and next.parentNode == parent:
+    if parentAsElement != nil and next.hasParent(parent):
       # removed node was not the last one
       parentAsElement.flags.incl(efChildElIndicesInvalid)
     nodeAsElement.internalElIndex = 0
   prev[]
 
-proc removeImpl(parent: ParentNode; ctx: JSContext; node: Node;
-    suppressObservers: bool) =
+proc removeImpl(parent: ParentNode; node: Node; suppressObservers: bool) =
   let oldRootNode = node.rootNode
   let document = oldRootNode.document
   # document is only nil for Document nodes, but those cannot call
@@ -1999,15 +2006,14 @@ proc removeImpl(parent: ParentNode; ctx: JSContext; node: Node;
     oldRootNode.assignSlottableDescendants()
   #TODO transient registered observers
   if not suppressObservers:
-    parent.queueTreeMutationRecord(ctx, [], [node], oldPreviousSibling,
+    parent.queueTreeMutationRecord([], [node], oldPreviousSibling,
       oldNextSibling)
   #TODO children changed steps
 
-proc remove*(node: Node; ctx: JSContext; suppressObservers = false) =
+proc remove*(node: Node; suppressObservers = false) =
   let parent = node.parentNode
-  if parent == nil:
-    return
-  parent.removeImpl(ctx, node, suppressObservers)
+  if parent != nil:
+    parent.removeImpl(node, suppressObservers)
 
 # e may be nil
 proc insertThrow*(ctx: JSContext; e: cstring): JSValue =
@@ -2053,23 +2059,22 @@ proc replaceChildWith*(parent: ParentNode; ctx: JSContext; child, node: Node):
     node.nextSibling
   else:
     childNextSibling
-  parent.asNode.document.adopt(node, ctx)
+  parent.asNode.document.adopt(node)
   var removedIdx = -1
-  if child.parentNode != nil:
+  if child.hasParent():
     removedIdx = 0
   var nodes: seq[Node] = @[]
   let fragment = node as DocumentFragment
   if fragment != nil:
     nodes = fragment.asParentNode.getChildList()
-  child.remove(ctx, suppressObservers = true)
+  child.remove(suppressObservers = true)
   parent.insert(ctx, node, referenceChild, suppressObservers = true)
   if fragment != nil:
-    parent.queueTreeMutationRecord(ctx, nodes, [child], childPreviousSibling,
+    parent.queueTreeMutationRecord(nodes, [child], childPreviousSibling,
       referenceChild)
   else:
-    parent.queueTreeMutationRecord(ctx, [node],
-      [child].toOpenArray(0, removedIdx), childPreviousSibling,
-      referenceChild)
+    parent.queueTreeMutationRecord([node], [child].toOpenArray(0, removedIdx),
+      childPreviousSibling, referenceChild)
   ok()
 
 proc replaceChildWithSlow(parent: Node; ctx: JSContext; child, node: Node):
@@ -2088,7 +2093,7 @@ proc clone(node: Node; ctx: JSContext; document: Document; deep: bool;
     fallbackRegistry: CustomElementRegistry): Node =
   let copy = if (let element = node as Element; element != nil):
     #TODO is value
-    let x = document.newElement(ctx, element.localName, element.namespaceURI,
+    let x = document.newElement(element.localName, element.namespaceURI,
       element.tagName)
     if x != nil:
       x.id = element.id
@@ -2336,7 +2341,8 @@ type GetRootNodeOptions = object of JSDict
 jsClassDef(Node):
   jsextends EventTargetDef
 
-  jsget Node, parentNode
+  proc parentNodeSlow(node: Node): Node {.jsfget: "parentNode".} =
+    node.parentNode.asNode
 
   proc baseURI(node: Node): Str {.jsfget.} =
     return node.document.baseURL.toStr()
@@ -2355,7 +2361,7 @@ jsClassDef(Node):
     if next == nil:
       # node is a Document.
       return node.internalNext
-    if next.parentNode != node.parentNode:
+    if not next.hasSameParentAs(node):
       # next is the root, or node is a shadow root (whose parent is nil).
       # return nil.
       let hack {.global.} = Node(nil)
@@ -2363,9 +2369,11 @@ jsClassDef(Node):
     return node.internalNext
 
   proc previousSibling*(node: Node): Node {.jsfget.} =
-    if node.parentNode == nil or node == node.parentNode.firstChild:
+    let prev = node.internalPrev[]
+    if prev == nil or not prev.hasParent() or prev.internalNext != node:
+      # prev is none (detached node), shadow root or last sibling
       return Node(nil)
-    return node.internalPrev[]
+    return prev
 
   proc ownerDocument(node: Node): Document {.jsfget.} =
     if node of Document:
@@ -2429,9 +2437,9 @@ jsClassDef(Node):
     return node.firstChildSlow != nil
 
   proc removeChild(ctx: JSContext; parent, node: Node): JSValue {.jsfunc.} =
-    if node.parentNode.asNode != parent:
+    if not node.hasParentAsNode(parent):
       return ctx.insertThrow(nil)
-    node.remove(ctx)
+    node.remove()
     return ctx.toJS(node)
 
   proc insertBefore(ctx: JSContext; parent, node: Node; before: NodeNil):
@@ -2543,7 +2551,7 @@ jsClassDef(Node):
   proc setNodeValue(ctx: JSContext; node: Node; data: DOMStringEmpty): Opt[void]
       {.jsfset: "nodeValue".} =
     if (let node = node as CharacterData; node != nil):
-      ctx.setData(node, data)
+      node.setData(data)
     elif (let node = node as Attr; node != nil):
       ctx.setValue(node, DOMString(data))
     return ok()
@@ -2613,7 +2621,7 @@ proc childNodeFunc(this: Node; ctx: JSContext; m: ChildNodeInsertMagic;
     argv: varargs[JSValueConst]): JSValue =
   # mixin ChildNode
   if m == cnimRemove:
-    this.remove(ctx)
+    this.remove()
   else:
     var nodes: seq[Node]
     ?ctx.toNodes(argv, this.document, nodes)
@@ -2631,7 +2639,7 @@ proc childNodeFunc(this: Node; ctx: JSContext; m: ChildNodeInsertMagic;
       of cnimAfter:
         return ctx.insertBeforeUndefined(parent, node, jsNull(prev))
       of cnimReplaceWith:
-        if this.parentNode == parent:
+        if not this.hasParent(parent):
           return ctx.replaceChildWithThrow(parent, this, node)
         parent.insert(ctx, node, prev)
       of cnimRemove: discard
@@ -2640,17 +2648,14 @@ proc childNodeFunc(this: Node; ctx: JSContext; m: ChildNodeInsertMagic;
 # ParentNode
 proc firstChild(parent: ParentNode): lent Node =
   let child = parent.internalFirst
-  if child != nil and child.parentNode == nil:
+  if child != nil and not child.hasParent():
     chaDebugAssert child of ShadowRoot
     return child.internalNext
   return parent.internalFirst
 
-proc firstChildShadow(parent: ParentNode): lent Node =
-  return parent.internalFirst
-
 proc setFirstChild(node: ParentNode; child: Node) =
   let first = node.internalFirst
-  if first != nil and first.parentNode == nil: # shadow root
+  if first != nil and not first.hasParent(): # shadow root
     first.internalNext = child
   else:
     node.internalFirst = child
@@ -2709,20 +2714,19 @@ proc getChildList*(node: ParentNode): seq[Node] =
 proc replaceAll(parent: ParentNode; ctx: JSContext; node: Node) =
   let removedNodes = parent.getChildList()
   for child in removedNodes:
-    child.remove(ctx, true)
+    child.remove(true)
   if node != nil:
     if (let fragment = node as DocumentFragment; fragment != nil):
       let nodes = fragment.asParentNode.getChildList()
       for it in nodes:
         parent.insert(ctx, it, Node(nil), suppressObservers = true)
-      parent.queueTreeMutationRecord(ctx, nodes, removedNodes, Node(nil),
-        Node(nil))
+      parent.queueTreeMutationRecord(nodes, removedNodes, Node(nil), Node(nil))
     else:
       parent.insert(ctx, node, Node(nil), suppressObservers = true)
-      parent.queueTreeMutationRecord(ctx, [node], removedNodes, Node(nil),
+      parent.queueTreeMutationRecord([node], removedNodes, Node(nil),
         Node(nil))
   elif removedNodes.len > 0:
-    parent.queueTreeMutationRecord(ctx, [], removedNodes, Node(nil), Node(nil))
+    parent.queueTreeMutationRecord([], removedNodes, Node(nil), Node(nil))
 
 proc replaceAll*(parent: ParentNode; ctx: JSContext; s: sink DOMString) =
   let text = if s.len > 0:
@@ -2820,14 +2824,14 @@ proc insertNodeInternal(parent: ParentNode; node, before: Node;
   else:
     node.internalNext = before
     let prev = move(before.internalPrev)
-    if prev[].internalNext == before and prev[].parentNode != nil:
+    if prev[].internalNext == before and prev[].hasParent():
       # prev is neither the last sibling, nor a shadow root
       prev[].internalNext = node
     node.internalPrev = prev
     before.internalPrev = node.toWeak()
     if before == parent.firstChild:
       parent.setFirstChild(node)
-  node.parentNode = parent
+  node.internalParent = parent.toWeak()
   let nodeAsElement = node as Element
   if nodeAsElement != nil:
     if before != nil and parentAsElement != nil:
@@ -2840,7 +2844,7 @@ proc insertNodeInternal(parent: ParentNode; node, before: Node;
 proc insert1(parent: ParentNode; ctx: JSContext; node, before: Node;
     postConnectionNodes: var seq[Element]) =
   let parentDocument = parent.asNode.document
-  parentDocument.adopt(node, ctx)
+  parentDocument.adopt(node)
   let rootNode = parent.asNode.rootNode
   let parentAsElement = parent as Element
   parent.insertNodeInternal(node, before, parentAsElement)
@@ -2900,11 +2904,11 @@ proc insert0(parent: ParentNode; ctx: JSContext; nodes: openArray[Node];
     parent.insert1(ctx, node, before, postConnectionNodes)
   #TODO children changed steps for parent
   if not suppressObservers:
-    parent.queueTreeMutationRecord(ctx, nodes, [], beforeBefore, before)
+    parent.queueTreeMutationRecord(nodes, [], beforeBefore, before)
   for element in postConnectionNodes:
     if (let element = element as HTMLScriptElement; element != nil):
       if element.asNode.isConnected and element.parserDocument == nil:
-        element.prepare(ctx)
+        element.prepare()
 
 proc insert*(parent: ParentNode; ctx: JSContext; node, before: Node;
     suppressObservers = false) =
@@ -2912,8 +2916,8 @@ proc insert*(parent: ParentNode; ctx: JSContext; node, before: Node;
     let nodes = fragment.asParentNode.getChildList()
     if nodes.len > 0:
       for child in nodes:
-        child.remove(ctx, suppressObservers = true)
-      fragment.asParentNode.queueTreeMutationRecord(ctx, nodes, [], Node(nil),
+        child.remove(suppressObservers = true)
+      fragment.asParentNode.queueTreeMutationRecord(nodes, [], Node(nil),
         Node(nil))
       parent.insert0(ctx, nodes, before, suppressObservers)
   else:
@@ -2926,7 +2930,7 @@ proc moveBefore(parent: ParentNode; ctx: JSContext; node, child: Node):
     return err("parent's root is not the same as node's root")
   if node.isInclusiveAncestorHost(parent.asNode):
     return err("node is an ancestor of parent")
-  if child != nil and child.parentNode != parent:
+  if child != nil and not child.hasParent(parent):
     return err("reference child is not an ancestor of parent")
   let nodeAsElement = node as Element
   if nodeAsElement == nil and not (node of CharacterData):
@@ -2955,14 +2959,12 @@ proc moveBefore(parent: ParentNode; ctx: JSContext; node, child: Node):
   let oldRootNodeLike = oldRootNode as RootNode
   let rootNode = parent.asNode.rootNode
   let rootNodeLike = rootNode as RootNode
+  var slotRemoved = false
   for desc in node.descendantsShadowIncl:
-    #TODO why is this a separate pass?
     let last = desc.lastChildSlow
     if last != nil and last.internalNext == node:
       # update root (but only if it isn't a shadow root inside node)
       last.internalNext = rootNode
-  var slotRemoved = false
-  for desc in node.descendantsShadowIncl:
     let descAsElement = desc as Element
     if descAsElement != nil:
       if (let slot = desc as HTMLSlotElement; slot != nil):
@@ -2972,13 +2974,13 @@ proc moveBefore(parent: ParentNode; ctx: JSContext; node, child: Node):
         oldRootNodeLike.removeElementId(descAsElement)
       if rootNodeLike != nil:
         rootNodeLike.addElementId(descAsElement)
-      descAsElement.movingSteps(descAsElement.asNode == node, oldParent)
+      descAsElement.movingSteps(descAsElement.asNode == node, oldRootNodeLike)
     #TODO connectedMoveCallback
   if slotRemoved:
     oldRootNode.assignSlottableDescendants()
-  oldParent.queueTreeMutationRecord(ctx, [], [node], oldPreviousSibling,
+  oldParent.queueTreeMutationRecord([], [node], oldPreviousSibling,
     oldNextSibling)
-  parent.queueTreeMutationRecord(ctx, [node], [], newPreviousSibling, child)
+  parent.queueTreeMutationRecord([node], [], newPreviousSibling, child)
   ok()
 
 proc moveBeforeImpl(parent: ParentNode; ctx: JSContext; node: Node;
@@ -3339,9 +3341,9 @@ jsClassDef(CharacterData):
 
   jsget CharacterData, data
 
-  proc setData(ctx: JSContext; this: CharacterData;
-      data: sink DOMStringEmpty) {.jsfset: "data".} =
-    this.asNode.queueMutationRecord(ctx, mrtCharacterData, CAtomNull,
+  proc setData(this: CharacterData; data: sink DOMStringEmpty) {.
+      jsfset: "data".} =
+    this.asNode.queueMutationRecord(mrtCharacterData, CAtomNull,
       CAtomNull, this.data.asStr.toStrNil(), [], [], Node(nil), Node(nil))
     this.data = DOMString(data)
 
@@ -3521,9 +3523,9 @@ proc getLiveCollections(document: Document; node: Node): seq[CollectionLike] =
       res.add(collection)
   move(res)
 
-proc adopt(document: Document; node: Node; ctx: JSContext) =
+proc adopt(document: Document; node: Node) =
   let oldDocument = node.document
-  node.remove(ctx)
+  node.remove()
   if oldDocument != document:
     # node is detached from the tree, so its internalNext is guaranteed to
     # be oldDocument; we want to override that.
@@ -3554,7 +3556,7 @@ proc adopt(document: Document; node: Node; ctx: JSContext) =
               it.internalNext = document.asNode
           #TODO custom element registry, img relevant mutations, adoptedCallback
           if (let templ = element as HTMLTemplateElement; templ != nil):
-            document.adopt(templ.content.asNode, ctx)
+            document.adopt(templ.content.asNode)
         if (let slot = oldDocument.asRootNode.getSlot(desc); slot != nil):
           # move manual slot assingment to new document
           oldDocument.asRootNode.unsetSlot(desc)
@@ -3909,7 +3911,7 @@ jsClassPublicDef(Document):
     if node of ShadowRoot:
       return JS_ThrowDOMException(ctx, "HierarchyRequestError",
         "shadow root nodes cannot be adopted")
-    document.adopt(node, ctx)
+    document.adopt(node)
     return ctx.toJS(node)
 
   proc importNode(ctx: JSContext; document: Document; node: Node;
@@ -4101,7 +4103,7 @@ jsClassPublicDef(Document):
       else:
         document.head.asElement
       if head != nil:
-        title = document.newElement(ctx, satTitle.view(), namespace)
+        title = document.newElement(satTitle.view(), namespace)
         if title != nil:
           var before = Node(nil)
           if head == root:
@@ -4157,17 +4159,16 @@ jsClassPublicDef(Document):
       satNamespaceHTML
     else:
       satUempty
-    ctx.toJSNew(document.newElement(ctx, localName, namespace))
+    ctx.toJSNew(document.newElement(localName, namespace))
 
   proc createElementNS(ctx: JSContext; document: Document;
       namespace: CAtomNullable; qualifiedName: CAtom): Opt[Element]
       {.jsnfunc.} =
-    let realm = document.realm
     var namespace = CAtom(namespace)
     var localName = qualifiedName
     ?ctx.validateAndExtract(namespace, localName, nvElement)
     #TODO custom elements (is)
-    ok(document.newElement(realm, localName, namespace, qualifiedName))
+    ok(document.newElement(localName, namespace, qualifiedName))
 
   proc createDocumentFragment(document: Document): DocumentFragment
       {.jsnfunc.} =
@@ -4399,9 +4400,9 @@ jsClassRaw(DOMImplementationDef, "DOMImplementation"):
       return JS_EXCEPTION
     doc.contentType = satTextHtml
     let doctype = doc.newDocumentType(str("html"), str(""), str(""))
-    let html = doc.newHTMLElement(ctx, ttHtml)
-    let head = doc.newHTMLElement(ctx, ttHead)
-    let body = doc.newHTMLElement(ctx, ttBody)
+    let html = doc.newHTMLElement(ttHtml)
+    let head = doc.newHTMLElement(ttHead)
+    let body = doc.newHTMLElement(ttBody)
     if doctype == nil or html == nil or head == nil or body == nil:
       return JS_EXCEPTION
     doc.asParentNode.append(ctx, doctype.asNode)
@@ -4410,7 +4411,7 @@ jsClassRaw(DOMImplementationDef, "DOMImplementation"):
     if not JS_IsUndefined(title):
       var ds: DOMString
       ?ctx.fromJS(title, ds)
-      let titleElement = doc.newHTMLElement(ctx, ttTitle)
+      let titleElement = doc.newHTMLElement(ttTitle)
       let text = doc.createTextNode(ds)
       if titleElement == nil or text == nil:
         return JS_EXCEPTION
@@ -4630,10 +4631,9 @@ jsClassRawForward(TreeWalkerDef, "TreeWalker"):
         if res == uint32(nfrAccept):
           this.currentNode = node
           return ok(node)
-      let parent = node.parentNode
-      if node == this.root or parent == nil:
+      if node == this.root or not node.hasParent():
         return ok(Node(nil))
-      node = parent.asNode
+      node = node.parentNode.asNode
       if ?ctx.filter(this, node) == uint32(nfrAccept):
         this.currentNode = node
         return ok(node)
@@ -5095,7 +5095,7 @@ proc hash(element: Element): Hash =
   hash(cast[pointer](element))
 
 proc isFirstVisualNode*(element: Element): bool =
-  let parent = element.parentNode
+  let parent = element.asNode.parentNode
   if parent != nil and element.elIndex == 0:
     for child in parent.childList:
       if child == element:
@@ -5106,7 +5106,7 @@ proc isFirstVisualNode*(element: Element): bool =
   return false
 
 proc isLastVisualNode*(element: Element): bool =
-  let parent = element.parentNode
+  let parent = element.asNode.parentNode
   if parent != nil:
     for child in parent.rchildList:
       if child == element:
@@ -5263,11 +5263,11 @@ proc precedes(this, other: Element): bool =
   false
 
 proc precedes(this, other: Node): bool =
-  if this == other.parentNode.asNode:
+  if other.hasParentAsNode(this):
     return true
-  if other == this.parentNode.asNode:
+  if this.hasParentAsNode(other):
     return false
-  if this.parentNode == other.parentNode:
+  if this.hasSameParentAs(other):
     for it in this.subsequentSiblings:
       if it == other:
         return true
@@ -5283,18 +5283,18 @@ proc findAncestorIncl*(element: Element; tagType: TagType): Element =
 proc scriptingEnabled(element: Element): bool =
   return element.asNode.document.scriptingEnabled
 
-proc parseFragment*(ctx: JSContext; target: ParentNode; s: openArray[char]):
-    DocumentFragment =
+proc parseFragment*(target: ParentNode; s: openArray[char]): DocumentFragment =
   # target is DocumentFragment or Element
   #TODO xml
   var element = target as Element
   if element == nil:
     element = (target as DocumentFragment).host
-  let newChildren = parseHTMLFragment(ctx, element, s)
+  let newChildren = parseHTMLFragment(element, s)
   let fragment = target.asNode.document.createDocumentFragment()
   if fragment != nil:
+    let realm = target.realm
     for child in newChildren:
-      fragment.asParentNode.append(ctx, child)
+      fragment.asParentNode.append(realm, child)
   return fragment
 
 type InsertAdjacentPosition = enum
@@ -5308,20 +5308,19 @@ proc insertAdjacent(ctx: JSContext; this: Element; position: DOMString;
   let pos0 = parseEnumNoCase[InsertAdjacentPosition](position.toOpenArray())
   if pos0.isErr:
     return JS_ThrowDOMException(ctx, "SyntaxError", "invalid position")
+  let parent = this.asNode.parentNode
   case pos0.get
   of iapBeforeBegin:
-    if this.asNode.parentNode == nil:
+    if parent == nil:
       JS_NULL
     else:
-      ctx.insertBefore(this.asNode.parentNode.asNode, node,
-        jsNull(this.asNode))
+      ctx.insertBefore(parent.asNode, node, jsNull(this.asNode))
   of iapAfterBegin:
     ctx.insertBefore(this.asNode, node, jsNull(this.asParentNode.firstChild))
   of iapBeforeEnd:
     ctx.insertBefore(this.asNode, node, jsNull(Node))
   of iapAfterEnd:
-    ctx.insertBefore(this.asNode.parentNode.asNode, node,
-      jsNull(this.asNode.nextSibling))
+    ctx.insertBefore(parent.asNode, node, jsNull(this.asNode.nextSibling))
 
 proc hover*(element: Element): bool =
   return efHover in element.flags
@@ -5591,9 +5590,7 @@ proc reflectAttr(element: Element; ctx: JSContext; attr: AttrData;
   element.reflectAttr(ctx, attr.name, attr.value.toStrNil(), oldValue)
 
 proc elIndex*(this: Element): uint32 =
-  if this.parentNode == nil:
-    return 0
-  let parent = this.asNode.parentElement
+  let parent {.cursor.} = this.asNode.parentNode as Element
   if parent == nil:
     return 0 # <html>
   if parent.asParentNode.firstChild == this:
@@ -5607,7 +5604,7 @@ proc elIndex*(this: Element): uint32 =
   return this.internalElIndex
 
 proc isPreviousSiblingOf*(this, other: Element): bool =
-  return this.parentNode == other.parentNode and this.elIndex <= other.elIndex
+  this.asNode.hasSameParentAs(other.asNode) and this.elIndex <= other.elIndex
 
 proc isDisabled*(this: Element): bool =
   case this.tagType
@@ -5632,11 +5629,10 @@ proc isDisabled*(this: Element): bool =
   else: #TODO form-associated custom element
     return false
 
-proc newElement*(document: Document; ctx: JSContext; localName: CAtom;
-    namespace = satNamespaceHTML): Element {.deprecated.} =
-  let realm = document.realm
+proc newElement*(document: Document; localName: CAtom;
+    namespace = satNamespaceHTML): Element =
   let tagName = localName.toStr().toUpperAscii().toAtom()
-  return document.newElement(realm, localName, namespace.view(), tagName)
+  return document.newElement(localName, namespace.view(), tagName)
 
 proc findRenderBlocking(document: Document; element: Element): int =
   var i = 0
@@ -5746,16 +5742,16 @@ proc removingSteps(element: Element; oldRootNode: RootNode) =
     element.removingStepsForm()
 
 proc movingSteps(element: Element; isSubtreeRoot: bool;
-    oldParent: ParentNode) =
+    oldRootNode: RootNode) =
   element.box = nil
   element.computed = nil
   if (let element = element as SheetElement; element != nil):
-    element.removeSheet(element.asNode.rootNode as RootNode)
+    element.removeSheet(oldRootNode)
     element.insertSheet()
   elif element.tagType == ttBase:
     element.asNode.document.internalBaseURL = URL(nil)
   else:
-    movingStepsForm(element)
+    element.movingStepsForm()
 
 proc delAttr(element: Element; ctx: JSContext; u: uint32) =
   var name = element.attrs[u].name
@@ -5765,7 +5761,7 @@ proc delAttr(element: Element; ctx: JSContext; u: uint32) =
     if i >= 0:
       name = name.substr(i)
   let oldValue = move(element.attrs[u].value)
-  element.asNode.queueMutationRecord(ctx, mrtAttributes, name,
+  element.asNode.queueMutationRecord(mrtAttributes, name,
     element.attrs[u].namespace, oldValue.toStrNil(), [], [],
     Node(nil), Node(nil))
   let map = element.getCachedAttributes()
@@ -5840,11 +5836,11 @@ proc setAttrImpl(element: Element; ctx: JSContext; namespace, name: CAtom;
         inc u
   if found:
     oldValue = move(element.attrs[u].value).toStrNil()
-    element.asNode.queueMutationRecord(ctx, mrtAttributes, name,
+    element.asNode.queueMutationRecord(mrtAttributes, name,
       CAtomNull, oldValue, [], [], Node(nil), Node(nil))
     element.attrs[u].value = value.asStr
   else:
-    element.asNode.queueMutationRecord(ctx, mrtAttributes, name,
+    element.asNode.queueMutationRecord(mrtAttributes, name,
       CAtomNull, str(nil), [], [], Node(nil), Node(nil))
     element.attrs.insert(AttrData(
       namespace: namespace,
@@ -5878,17 +5874,18 @@ proc setAttrNS(element: Element; ctx: JSContext; namespace: CAtomNullable;
   element.setAttrImpl(ctx, namespace, qualifiedName, value)
   ok()
 
-proc sinkAttrs*(element: Element; ctx: JSContext; attrs: sink AttrDataList) =
+proc sinkAttrs*(element: Element; attrs: sink AttrDataList) =
+  let realm = element.realm
   element.attrs = move(attrs)
   for attr in element.attrs:
-    element.reflectAttr(ctx, attr, str(nil))
+    element.reflectAttr(realm, attr, str(nil))
 
-proc addAttrsIfMissing*(element: Element; ctx: JSContext;
-    attrs: AttrDataList) =
+proc addAttrsIfMissing*(element: Element; attrs: AttrDataList) =
+  let realm = element.realm
   for attr in attrs:
     # not optimal, but used very rarely so it's fine
     if element.findAttr(attr.name) == uint32.high:
-      element.setAttr(ctx, attr.name, attr.value.asDOMString)
+      element.setAttr(realm, attr.name, attr.value.asDOMString)
 
 proc hint*(element: Element): bool =
   efHint in element.flags
@@ -5985,9 +5982,9 @@ proc toInnerText(this: Element; ctx: JSContext; s: openArray[char]):
     cr = c == '\r'
   if cr:
     text &= "<br>"
-  let root = this.asNode.document.newHTMLElement(ctx, ttDiv)
+  let root = this.asNode.document.newHTMLElement(ttDiv)
   if root != nil:
-    return ctx.parseFragment(root.asParentNode, text.toOpenArray())
+    return parseFragment(root.asParentNode, text.toOpenArray())
   return DocumentFragment(nil)
 
 jsClassPublicDef(Element):
@@ -6118,7 +6115,7 @@ jsClassPublicDef(Element):
 
   proc setInnerHTML(ctx: JSContext; element: Element; s: DOMStringEmpty)
       {.jsfset: "innerHTML".} =
-    let fragment = ctx.parseFragment(element.asParentNode,
+    let fragment = parseFragment(element.asParentNode,
       DOMString(s).toOpenArray()).asNode
     if fragment != nil:
       let templ = element as HTMLTemplateElement
@@ -6130,19 +6127,19 @@ jsClassPublicDef(Element):
 
   proc outerHTML(ctx: JSContext; element: Element; s: DOMStringEmpty): JSValue
       {.jsfset.} =
-    let parent0 = element.parentNode
+    let parent0 = element.asNode.parentNode
     if parent0 == nil:
       return JS_UNDEFINED
     if parent0 of Document:
       return JS_ThrowDOMException(ctx, "NoModificationAllowedError",
         "outerHTML is disallowed for document elements")
     let parent = if parent0 of DocumentFragment:
-      element.asNode.document.newHTMLElement(ctx, ttBody).asElement
+      element.asNode.document.newHTMLElement(ttBody).asElement
     else:
       # neither a document, nor a document fragment => parent must be an
       # element node
       parent0 as Element
-    let fragment = ctx.parseFragment(parent.asParentNode,
+    let fragment = parseFragment(parent.asParentNode,
       DOMString(s).toOpenArray())
     if fragment == nil:
       return JS_EXCEPTION
@@ -6155,27 +6152,27 @@ jsClassPublicDef(Element):
     if pos0.isErr:
       return JS_ThrowDOMException(ctx, "SyntaxError", "invalid position")
     let position = pos0.get
+    let parent = this.asNode.parentNode
     var nodeCtx = this
     if position in {iapBeforeBegin, iapAfterEnd}:
-      if this.parentNode of Document or this.parentNode == nil:
+      if parent of Document or parent == nil:
         return JS_ThrowDOMExceptionNoParent(ctx)
-      nodeCtx = this.asNode.parentElement
+      nodeCtx = parent as Element
     if nodeCtx == nil or
         not this.asNode.document.isxml and nodeCtx.tagType == ttHtml:
-      nodeCtx = this.asNode.document.newHTMLElement(ctx, ttBody).asElement
+      nodeCtx = this.asNode.document.newHTMLElement(ttBody).asElement
       if nodeCtx == nil:
         return JS_EXCEPTION
-    let fragment = ctx.parseFragment(nodeCtx.asParentNode,
+    let fragment = parseFragment(nodeCtx.asParentNode,
       text.toOpenArray()).asNode
     if fragment == nil:
       return JS_EXCEPTION # OOM
     case position
-    of iapBeforeBegin: this.parentNode.insert(ctx, fragment, this.asNode)
+    of iapBeforeBegin: parent.insert(ctx, fragment, this.asNode)
     of iapAfterBegin:
       this.asParentNode.insert(ctx, fragment, this.asParentNode.firstChild)
     of iapBeforeEnd: this.asParentNode.append(ctx, fragment)
-    of iapAfterEnd:
-      this.parentNode.insert(ctx, fragment, this.asNode.nextSibling)
+    of iapAfterEnd: parent.insert(ctx, fragment, this.asNode.nextSibling)
     return JS_UNDEFINED
 
   proc insertAdjacentElement(ctx: JSContext; this: Element;
@@ -6379,7 +6376,7 @@ jsClassPublicDef(Element):
         return err()
       let removedNodes = old.asParentNode.getChildList()
       for child in removedNodes:
-        child.remove(ctx)
+        child.remove()
       old.declarative = false
       return ok(old)
     let shadow = this.attachShadowInternal(init, customElements)
@@ -6518,7 +6515,7 @@ proc assignSlottables(slot: HTMLSlotElement; shadow: ShadowRoot) =
     if shadow.slotAssignment == samManual:
       for node in slot.manual:
         let node {.cursor.} = node[]
-        if node != nil and shadow.host.asParentNode == node.parentNode:
+        if node != nil and node.hasParent(shadow.host.asParentNode):
           slot.nodes.add(node)
           shadow.asRootNode.setSlot(node, slot)
     else:
@@ -6553,7 +6550,7 @@ jsClassPublicDef(ShadowRoot):
 
   proc setInnerHTML(ctx: JSContext; this: ShadowRoot; s: DOMStringEmpty)
       {.jsfset: "innerHTML".} =
-    let fragment = ctx.parseFragment(this.asParentNode,
+    let fragment = parseFragment(this.asParentNode,
       DOMString(s).toOpenArray()).asNode
     if fragment != nil:
       this.asParentNode.replaceAll(ctx, fragment)
@@ -6677,7 +6674,7 @@ proc newCSSStyleDeclaration(ctx: JSContext; element: Element; value: Str;
   # Note: element may be nil
   ctx.jsNew CSSStyleDeclarationObj(
     decls: value.parseDeclarations(),
-    element: if element != nil: element.toWeak() else: weakNil(Element),
+    element: element.toWeakNil(),
     computed: computed,
     readonly: readonly
   )
@@ -6850,9 +6847,8 @@ jsClassDef(CSSStyleDeclaration):
       return JS_EXCEPTION
 
 # HTMLElement
-proc newHTMLElement*(document: Document; ctx: JSContext; tagType: TagType):
-    HTMLElement =
-  let element = document.newElement(ctx, tagType.toStaticAtom().view(),
+proc newHTMLElement*(document: Document; tagType: TagType): HTMLElement =
+  let element = document.newElement(tagType.toStaticAtom().view(),
     satNamespaceHTML)
   return element as HTMLElement
 
@@ -7273,7 +7269,7 @@ jsClassPublicDef(HTMLAnchorElement):
 proc newAudio(ctx: JSContext; this_target: JSValueConst; argc: cint;
     argv: JSValueConstArray): JSValue {.cdecl.} =
   let document = ctx.getDocument()
-  let this = document.newHTMLElement(ctx, ttAudio)
+  let this = document.newHTMLElement(ttAudio)
   if argc >= 1 and not JS_IsUndefined(argv[0]):
     var ds: DOMString
     ?ctx.fromJS(argv[0], ds)
@@ -7415,17 +7411,16 @@ jsClassDef(HTMLCanvasElement):
     window.corsFetch(request, toBlob0, env)
 
 # <details>
-proc initDetails(this: HTMLElement; ctx: JSContext; document: Document):
-    Opt[void] =
+proc initDetails(this: HTMLElement; document: Document): Opt[void] =
   let shadow = this.asElement.attachShadowInternal(
     ShadowRootInit(mode: srmClosed, slotAssignment: samNamed),
     document.customElements
   )
-  let defaultSummary = document.newHTMLElement(ctx, ttSummary)
+  let defaultSummary = document.newHTMLElement(ttSummary)
   let text = document.createTextNode(domStr("Details"))
-  let slot1 = document.newHTMLElement(ctx, ttSlot)
-  let slot2 = document.newHTMLElement(ctx, ttSlot)
-  let style = document.newHTMLElement(ctx, ttStyle)
+  let slot1 = document.newHTMLElement(ttSlot)
+  let slot2 = document.newHTMLElement(ttSlot)
+  let style = document.newHTMLElement(ttStyle)
   let styleText = document.createTextNode(domStr("""
 :host summary {
   display: list-item;
@@ -7439,14 +7434,15 @@ proc initDetails(this: HTMLElement; ctx: JSContext; document: Document):
   if shadow == nil or defaultSummary == nil or text == nil or slot1 == nil or
       slot2 == nil or style == nil or styleText == nil:
     return err()
-  defaultSummary.asParentNode.append(ctx, text.asNode)
-  slot1.asParentNode.append(ctx, defaultSummary.asNode)
-  shadow.asParentNode.append(ctx, slot1.asNode)
-  shadow.asParentNode.append(ctx, slot2.asNode)
-  style.asParentNode.append(ctx, styleText.asNode)
-  shadow.asParentNode.append(ctx, style.asNode)
+  let realm = document.realm
+  defaultSummary.asParentNode.append(realm, text.asNode)
+  slot1.asParentNode.append(realm, defaultSummary.asNode)
+  shadow.asParentNode.append(realm, slot1.asNode)
+  shadow.asParentNode.append(realm, slot2.asNode)
+  style.asParentNode.append(realm, styleText.asNode)
+  shadow.asParentNode.append(realm, style.asNode)
   #TODO content-visibility
-  slot2.asElement.setAttr(ctx, satStyle, domStr("display: none"))
+  slot2.asElement.setAttr(realm, satStyle, domStr("display: none"))
   ok()
 
 proc clickSummary*(this: HTMLElement; ctx: JSContext) =
@@ -7496,7 +7492,7 @@ proc toggleDetailsTask(ctx: JSContext; env: JSTaskEnv): Opt[void] =
 proc newImage(ctx: JSContext; _: JSValueConst; argc: cint;
     argv: JSValueConstArray): JSValue {.cdecl.} =
   let document = ctx.getDocument()
-  let this = document.newHTMLElement(ctx, ttImg)
+  let this = document.newHTMLElement(ttImg)
   if argc >= 1 and not JS_IsUndefined(argv[0]):
     var x: uint32
     ?ctx.fromJS(argv[0], x)
@@ -7882,7 +7878,8 @@ proc fetchSingleModule(element: HTMLScriptElement; ctx: JSContext; url: URL;
 
 proc execute*(element: HTMLScriptElement) =
   let document = element.asNode.document
-  let window = document.window #TODO this is wrong
+  let realm = element.realm
+  let window = realm.getWindow()
   if document != element.preparationTimeDocument or window == nil:
     return
   let i = document.findRenderBlocking(element.asElement)
@@ -7910,13 +7907,12 @@ proc execute*(element: HTMLScriptElement) =
     if JS_IsException(script.record.vc):
       window.logException(script.baseURL)
     else:
-      let ctx = window.realm #TODO element realm?
       if window.settings.scripting != smFalse:
-        element.prepare(ctx)
-        let rt = JS_GetRuntime(ctx)
+        element.prepare()
+        let rt = JS_GetRuntime(realm)
         let inScript = rt.getOpaque().inScript
         let record = script.record.toJSValue()
-        let ret = ctx.evalFunction(record) # consumes record
+        let ret = realm.evalFunction(record) # consumes record
         if JS_IsException(ret):
           window.logException(script.baseURL)
         rt.cleanUpScript(inScript)
@@ -7929,14 +7925,15 @@ proc execute*(element: HTMLScriptElement) =
       cancelable = false)
 
 # https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-proc prepare*(element: HTMLScriptElement; ctx: JSContext) =
+proc prepare*(element: HTMLScriptElement) =
   if element.alreadyStarted:
     return
   let parserDocument = element.parserDocument
   element.parserDocument = Document(nil)
   if parserDocument != nil and not element.asElement.attrb(satAsync):
     element.forceAsync = true
-  let window = element.asNode.document.window
+  let realm = element.realm
+  let window = realm.getWindow()
   let sourceText = element.asParentNode.childTextContent
   if not element.asElement.attrb(satSrc) and sourceText == "" or
       not element.asNode.isConnected or window == nil:
@@ -8010,7 +8007,8 @@ proc prepare*(element: HTMLScriptElement; ctx: JSContext) =
     let baseURL = document.baseURL
     case element.scriptType
     of stClassic:
-      let script = ctx.newClassicScript(sourceText, baseURL, options, settings)
+      let script = realm.newClassicScript(sourceText, baseURL, options,
+        settings)
       element.markAsReady(script)
     of stModule:
       element.delayingTheLoadEvent = true
@@ -8056,7 +8054,7 @@ proc prepare*(element: HTMLScriptElement; ctx: JSContext) =
         let source = response.stream.readAll().toOpenArray()
           .decodeAll(encoding)
         response.stream.sclose()
-        let script = ctx.newClassicScript(source, response.url, options,
+        let script = realm.newClassicScript(source, response.url, options,
           settings, mutedErrors = false)
         element.markAsReady(script)
   else:
@@ -8153,10 +8151,10 @@ proc deleteRow(ctx: JSContext; rows: HTMLCollection; index: int32): Opt[void] =
     return err()
   if index == -1:
     let it = rows.item(uint32(nrows - 1))
-    it.asNode.remove(ctx)
+    it.asNode.remove()
   elif nrows > 0:
     let it = rows.item(uint32(index))
-    it.asNode.remove(ctx)
+    it.asNode.remove()
   ok()
 
 jsClassDef(HTMLTableElement):
@@ -8176,7 +8174,7 @@ jsClassDef(HTMLTableElement):
       return JS_ThrowTypeError(ctx, "%s tag expected", cstring($tagType))
     let old = this.asParentNode.findFirstChildOf(tagType)
     if old != nil:
-      old.asNode.remove(ctx)
+      old.asNode.remove()
     if sect == nil:
       return JS_UNDEFINED
     ctx.insertBeforeUndefined(this.asParentNode, HTMLElement(sect).asNode,
@@ -8199,7 +8197,7 @@ jsClassDef(HTMLTableElement):
     else: Node(nil) # tfoot
     var element = this.asParentNode.findFirstChildOf(tagType)
     if element == nil:
-      element = this.asNode.document.newHTMLElement(ctx, tagType).asElement
+      element = this.asNode.document.newHTMLElement(tagType).asElement
       if element != nil:
         this.asParentNode.insert(ctx, element.asNode, before)
     return element
@@ -8209,7 +8207,7 @@ jsClassDef(HTMLTableElement):
         jsmfunc("deleteTFoot", ttTfoot).} =
     let element = this.asParentNode.findFirstChildOf(tag)
     if element != nil:
-      element.asNode.remove(ctx)
+      element.asNode.remove()
 
   proc insertRow(ctx: JSContext; this: HTMLTableElement; index: int32 = -1):
       Opt[HTMLElement] {.jsfunc.} =
@@ -8220,17 +8218,17 @@ jsClassDef(HTMLTableElement):
     if index < -1 or index > int64(nrows):
       JS_ThrowDOMException(ctx, "IndexSizeError", "index out of bounds")
       return err()
-    let tr = this.asNode.document.newHTMLElement(ctx, ttTr)
+    let tr = this.asNode.document.newHTMLElement(ttTr)
     if nrows == 0:
       let tbody = ctx.createTableChild(this, ttTbody)
       if tbody != nil:
         tbody.asParentNode.append(ctx, tr.asNode)
     elif index == -1 or uint32(index) == nrows:
       let it = rows.item(nrows - 1)
-      it.parentNode.append(ctx, tr.asNode)
+      it.asNode.parentNode.append(ctx, tr.asNode)
     else:
       let it = rows.item(uint32(index))
-      it.parentNode.insert(ctx, tr.asNode, it.asNode)
+      it.asNode.parentNode.insert(ctx, tr.asNode, it.asNode)
     ok(tr)
 
   proc deleteRow(ctx: JSContext; this: HTMLTableElement; index: int32 = -1):
@@ -8256,7 +8254,7 @@ jsClassDef(HTMLTableSectionElement):
     if index < -1 or index > int64(nrows):
       JS_ThrowDOMException(ctx, "IndexSizeError", "index out of bounds")
       return err()
-    let tr = this.asNode.document.newHTMLElement(ctx, ttTr)
+    let tr = this.asNode.document.newHTMLElement(ttTr)
     let before = if index == -1 or index == int64(nrows):
       Node(nil)
     else:
@@ -8477,16 +8475,16 @@ proc newHTMLElementInternal(tagType: TagType; document: Document):
   ctx.jsNewOf(HTMLElementObj(), classid)
 
 #TODO custom elements
-proc newElement(document: Document; ctx: JSContext;
+proc newElement(document: Document;
     localName, namespaceURI, tagName: sink CAtom): Element =
-  let ctx = document.realm
+  let realm = document.realm
   let tagType = localName.toTagType()
   let element = if namespaceURI == satNamespaceHTML:
     newHTMLElementInternal(tagType, document).asElement
   elif namespaceURI == satNamespaceSVG:
-    ctx.newSVGElementInternal(tagType)
+    realm.newSVGElementInternal(tagType)
   else:
-    ctx.jsNew ElementObj()
+    realm.jsNew ElementObj()
   element.id = satUempty.view()
   element.slot = satUempty.view()
   element.custom = if localName.isValidCustomElementName():
@@ -8500,7 +8498,7 @@ proc newElement(document: Document; ctx: JSContext;
   element.internalNext = document.asNode
   if document.quirksMode == qmQuirks:
     element.flags.incl(efQuirks)
-  if isDetails and HTMLElement(element).initDetails(ctx, document).isErr:
+  if isDetails and HTMLElement(element).initDetails(document).isErr:
     return Element(nil)
   element
 
