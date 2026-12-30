@@ -77,7 +77,6 @@ import std/macros
 import std/typetraits
 
 import js/constcharp
-import js/cutils
 import js/fromjs
 import js/jsnull
 import js/jsopaque
@@ -224,12 +223,11 @@ proc setGlobal(ctx: JSContext; obj: pointer): JSCode =
   let ctxOpaque = ctx.getOpaque()
   if ctxOpaque != nil:
     var isNew: JS_BOOL
-    let rt = JS_GetRuntime(ctx)
-    let obj = JS_DupForeignObject(rt, obj)
+    let obj = JS_DupForeignObject(ctx, obj)
     let ret = JS_ForeignObjectToValue(ctx, obj, JS_UNDEFINED.vc, isNew)
     let dummy = ?tryTraceObj(ret)
     chaAssert isNew != 0
-    ctxOpaque.globalObj = JS_DupForeignObject(rt, obj)
+    ctxOpaque.globalObj = JS_DupForeignObject(ctx, obj)
     let sym = ?trace(JS_NewPrivateSymbol(ctx))
     let atom = JS_ValueToAtom(ctx, sym.vc)
     ?ctx.defineProperty(ctxOpaque.global, atom, dummy.toJSValue())
@@ -280,29 +278,14 @@ proc pairsForEach(ctx: JSContext; this: JSValueConst; argc: cint;
   let nextMethod = ?ctx.getProperty(iter.vc, jstNext)
   var res = JS_UNDEFINED
   while true:
-    var entry: JSValue
-    case ctx.fromJSSeqIt(iter.vc, nextMethod.vc, entry)
-    of sirException:
-      res = JS_EXCEPTION
+    var done: JS_BOOL
+    let entry = ?trace(JS_IteratorNext(ctx, iter.vc, nextMethod.vc, done))
+    if done != 0:
       break
-    of sirDone:
-      break
-    of sirContinue:
-      let key = trace(JS_GetPropertyUint32(ctx, entry.vc, 0))
-      if JS_IsException(key):
-        JS_FreeValue(ctx, entry)
-        res = JS_EXCEPTION
-        break
-      let value = trace(JS_GetPropertyUint32(ctx, entry.vc, 1))
-      JS_FreeValue(ctx, entry)
-      if JS_IsException(value.vc):
-        res = JS_EXCEPTION
-        break
-      let res2 = trace(ctx.call(fun, JS_UNDEFINED.vc, key.vc, value.vc,
-        this.value))
-      if JS_IsException(res2):
-        res = JS_EXCEPTION
-        break
+    let key = ?trace(JS_GetPropertyUint32(ctx, entry.vc, 0))
+    let value = ?trace(JS_GetPropertyUint32(ctx, entry.vc, 1))
+    discard ?trace(ctx.call(fun, JS_UNDEFINED.vc, key.vc, value.vc,
+      this.value))
   res
 
 proc defineIterableProps(ctx: JSContext; iterable: JSIterableType;
@@ -1166,10 +1149,13 @@ proc jsClassTypeRecurse(markList, finList, recList: NimNode) =
               (impl[2][0].getType().sameType(JSRef.getType()) or
                impl[2][0].getType().sameType(JSNullRef.getType())):
             markList.add(quote do:
-              JS_MarkForeignObject(rt, cast[pointer](this.`varNode`), markFunc)
+              if cast[pointer](this.`varNode`) != nil:
+                JS_MarkForeignObject(rt, cast[pointer](this.`varNode`),
+                  markFunc)
             )
             finList.add(quote do:
-              JS_FreeForeignObject(rt, cast[pointer](this.`varNode`))
+              if cast[pointer](this.`varNode`) != nil:
+                JS_FreeForeignObjectRT(rt, cast[pointer](this.`varNode`))
             )
           else:
             # The GC delays free'ing JSRef/JSValue until all finalizers

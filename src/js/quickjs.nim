@@ -2,16 +2,9 @@
 
 import io/chafile
 import js/constcharp
-import js/cutils
 import js/dtoa
 import js/libregexp
 import utils/twtstr
-
-{.passl: "-lm".}
-
-const CFLAGS = "-fwrapv -DCONFIG_VERSION='\"cha\"' -DCONFIG_NO_ATOMICS"
-
-{.compile("../../lib/quickjs/quickjs.c", CFLAGS).}
 
 {.passc: "-I" & currentSourcePath().parentDir().}
 
@@ -105,6 +98,8 @@ type
   JSModuleDefT {.importc: "JSModuleDef", header: qjsheader,
     incompleteStruct.} = object
 
+  JS_BOOL* = cint
+
   JSRuntime* = ptr JSRuntimeT
   JSContext* = ptr JSContextT
   JSModuleDef* = ptr JSModuleDefT
@@ -141,7 +136,7 @@ type
     opaque: pointer): JSModuleDef {.cdecl.}
   JSJobFunc* = proc(ctx: JSContext; argc: cint;
     argv: JSValueConstArray): JSValue {.cdecl.}
-  JSGCObjectHeader* {.importc, header: qjsheader.} = object
+  JSGCObjectHeader* {.importc, header: qjsheader, incompleteStruct.} = object
   JSFreeArrayBufferDataFunc* = proc(rt: JSRuntime; opaque, p: pointer) {.
     cdecl, raises: [].}
 
@@ -711,10 +706,12 @@ proc JS_NewSymbol*(ctx: JSContext; description: cstringConst;
 # cha extensions - unstable API!
 proc JS_NewForeignObject*(ctx: JSContext; classId: JSClassID; size: csize_t):
   pointer
-proc JS_DupForeignObject*(rt: JSRuntime; p: pointer): pointer
+proc JS_DupForeignObject*(ctx: JSContext; p: pointer): pointer
+proc JS_DupForeignObjectRT*(rt: JSRuntime; p: pointer): pointer
 proc JS_GetForeignObjectRealm*(rt: JSRuntime; p: pointer): JSContext
 proc JS_MarkForeignObject*(rt: JSRuntime; p: pointer; mark_func: JS_MarkFunc)
-proc JS_FreeForeignObject*(rt: JSRuntime; p: pointer)
+proc JS_FreeForeignObject*(ctx: JSContext; p: pointer)
+proc JS_FreeForeignObjectRT*(rt: JSRuntime; p: pointer)
 proc JS_GetForeignClassID*(p: pointer): JSClassID
 proc JS_ForeignObjectToValue*(ctx: JSContext; p: pointer; ctor: JSValueConst;
   is_new: var JS_BOOL): JSValue
